@@ -9,7 +9,7 @@ const links = [
   { href: "/account", label: "Account" },
   { href: "/paper-account", label: "Paper" },
   { href: "/settings", label: "Settings" },
-  { href: "/latency", label: "Activity" },
+  { href: "/latency", label: "Latency Lab" },
 ];
 
 export default function Nav() {

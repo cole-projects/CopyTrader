@@ -58,7 +58,7 @@ class PaperExecutor:
 
         try:
             # 1. Create order request
-            fixed_stake = self.strategy.fixed_stake_usd or 3.0
+            fixed_stake, _, _, _ = self.strategy.copy_limits(live=False)
 
             # Calculate quantity (simple: stake / price)
             quantity = fixed_stake / current_price
@@ -380,10 +380,9 @@ class LiveExecutor:
             return None
 
         strategy = self.db.query(StrategySettings).filter_by(id="singleton").first()
-        stake = (strategy.fixed_stake_usd if strategy and strategy.fixed_stake_usd else None) or 3.0
-        tolerance_cents = (
-            strategy.max_price_difference_cents if strategy and strategy.max_price_difference_cents else None
-        ) or 2.0
+        if strategy is None:
+            strategy = StrategySettings(id="singleton")
+        stake, _, tolerance_cents, _ = strategy.copy_limits(live=True)
         order_body = build_live_order(
             market_slug=us_market_id,
             outcome=outcome_key,

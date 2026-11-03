@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.models.signal import CopyOpportunity
 from app.models.settings import StrategySettings
 from app.models.order import Position
-from app.config import settings
+from app.config import read_execution_mode, settings
 
 logger = logging.getLogger(__name__)
 
@@ -68,10 +68,11 @@ class RiskEngine:
         now = datetime.utcnow()
         self.strategy = self._load_strategy()
         order_side = (side or "BUY").upper()
+        live = read_execution_mode().allows_live_orders
+        fixed_stake, max_exposure, max_price_diff_cents, max_age = self.strategy.copy_limits(live)
 
         # 1. Check signal age (spec: default 120 seconds)
         age_seconds = (now - source_timestamp).total_seconds()
-        max_age = self.strategy.max_signal_age_seconds or 120
 
         if age_seconds > max_age:
             return RiskEvaluation(
@@ -86,7 +87,6 @@ class RiskEngine:
 
         # 2. Check price tolerance (spec: default 2¢)
         if current_us_price is not None:
-            max_price_diff_cents = self.strategy.max_price_difference_cents or 2.0
             if order_side == "SELL":
                 actual_diff_cents = (source_price - current_us_price) * 100
             else:
@@ -106,8 +106,6 @@ class RiskEngine:
                 )
 
         # 3. Check order minimum & precision
-        fixed_stake = self.strategy.fixed_stake_usd or 3.0
-
         if us_market_min_qty is not None and current_us_price is not None:
             min_cost = us_market_min_qty * current_us_price
 
@@ -126,7 +124,6 @@ class RiskEngine:
 
         # 4. Check global exposure cap
         current_exposure = self._calculate_current_exposure(source_trader_wallet)
-        max_exposure = self.strategy.max_open_exposure_usd or 15.0
 
         remaining_capacity = max_exposure - current_exposure
         if remaining_capacity < fixed_stake:

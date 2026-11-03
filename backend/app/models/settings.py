@@ -13,6 +13,11 @@ class StrategySettings(Base):
     max_price_difference_cents = Column(Float, default=2.0)
     max_signal_age_seconds = Column(Integer, default=120)
 
+    paper_fixed_stake_usd = Column(Float, default=5.0)
+    paper_max_open_exposure_usd = Column(Float, default=50.0)
+    paper_max_price_difference_cents = Column(Float, default=5.0)
+    paper_max_signal_age_seconds = Column(Integer, default=180)
+
     paper_mode = Column(Boolean, default=True)
     live_trading_enabled = Column(Boolean, default=False)
 
@@ -27,3 +32,19 @@ class StrategySettings(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     notes = Column(Text, nullable=True)
+
+    def copy_limits(self, live: bool) -> tuple[float, float, float, int]:
+        """Stake, exposure, price-difference cents, and max age for this mode."""
+        if live:
+            return (
+                self.fixed_stake_usd or 3.0,
+                self.max_open_exposure_usd or 15.0,
+                self.max_price_difference_cents or 2.0,
+                self.max_signal_age_seconds or 120,
+            )
+        return (
+            self.paper_fixed_stake_usd or 5.0,
+            self.paper_max_open_exposure_usd or 50.0,
+            self.paper_max_price_difference_cents or 5.0,
+            self.paper_max_signal_age_seconds or 180,
+        )

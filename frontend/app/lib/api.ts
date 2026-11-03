@@ -49,6 +49,10 @@ export interface StrategySettings {
   max_open_exposure_usd: number;
   max_price_difference_cents: number;
   max_signal_age_seconds: number;
+  paper_fixed_stake_usd?: number;
+  paper_max_open_exposure_usd?: number;
+  paper_max_price_difference_cents?: number;
+  paper_max_signal_age_seconds?: number;
   paper_mode: boolean;
   live_trading_enabled: boolean;
   automation_paused: boolean;

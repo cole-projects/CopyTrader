@@ -20,7 +20,7 @@ const inputClass =
   "w-28 rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-900 outline-none focus:border-gray-900";
 
 export default function SettingsPage() {
-  const [liveSettings, setLiveSettings] = useState<StrategySettings | null>(null);
+  const [settings, setSettings] = useState<StrategySettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -29,12 +29,16 @@ export default function SettingsPage() {
   const [traderWallet, setTraderWallet] = useState("");
   const [addingTrader, setAddingTrader] = useState(false);
   const [removingTrader, setRemovingTrader] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"live" | "paper">("live");
 
   useEffect(() => {
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    if (tab === "paper" || tab === "live") setActiveTab(tab);
+
     const fetchSettings = async () => {
       try {
         const data = await getStrategySettings().catch(() => null);
-        if (data) setLiveSettings(data);
+        if (data) setSettings(data);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load settings");
       } finally {
@@ -86,24 +90,45 @@ export default function SettingsPage() {
   };
 
   const handleChange = (key: keyof StrategySettings, value: number | boolean) => {
-    if (liveSettings) setLiveSettings({ ...liveSettings, [key]: value });
+    if (settings) setSettings({ ...settings, [key]: value });
   };
 
-  const handleSave = async () => {
-    if (!liveSettings) return;
+  const handleSaveLive = async () => {
+    if (!settings) return;
     setSaving(true);
     setError(null);
     setSuccess(null);
     try {
       await updateStrategySettings({
-        fixed_stake_usd: liveSettings.fixed_stake_usd,
-        max_open_exposure_usd: liveSettings.max_open_exposure_usd,
-        max_price_difference_cents: liveSettings.max_price_difference_cents,
-        max_signal_age_seconds: liveSettings.max_signal_age_seconds,
-        price_recovery_monitoring_enabled: liveSettings.price_recovery_monitoring_enabled,
-        copy_source_exits: liveSettings.copy_source_exits,
+        fixed_stake_usd: settings.fixed_stake_usd,
+        max_open_exposure_usd: settings.max_open_exposure_usd,
+        max_price_difference_cents: settings.max_price_difference_cents,
+        max_signal_age_seconds: settings.max_signal_age_seconds,
+        price_recovery_monitoring_enabled: settings.price_recovery_monitoring_enabled,
+        copy_source_exits: settings.copy_source_exits,
       });
-      setSuccess("Settings saved");
+      setSuccess("Live settings saved");
+      setTimeout(() => setSuccess(null), 3000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save settings");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSavePaper = async () => {
+    if (!settings) return;
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await updateStrategySettings({
+        paper_fixed_stake_usd: settings.paper_fixed_stake_usd ?? 5,
+        paper_max_open_exposure_usd: settings.paper_max_open_exposure_usd ?? 50,
+        paper_max_price_difference_cents: settings.paper_max_price_difference_cents ?? 5,
+        paper_max_signal_age_seconds: settings.paper_max_signal_age_seconds ?? 180,
+      });
+      setSuccess("Paper settings saved");
       setTimeout(() => setSuccess(null), 3000);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save settings");
@@ -120,7 +145,7 @@ export default function SettingsPage() {
     );
   }
 
-  if (!liveSettings) {
+  if (!settings) {
     return (
       <Page title="Settings">
         <Banner tone="bad">Could not load settings.</Banner>
@@ -129,7 +154,7 @@ export default function SettingsPage() {
   }
 
   return (
-    <Page title="Settings" subtitle="Wallets to watch and how much to copy">
+    <Page title="Settings" subtitle="Wallets to watch, plus separate live and paper limits">
       {error && <Banner tone="bad">{error}</Banner>}
       {success && <Banner tone="ok">{success}</Banner>}
 
@@ -175,90 +200,177 @@ export default function SettingsPage() {
         </div>
       </Card>
 
-      <Card title="Copy size" description="These limits apply to every copy, paper or live.">
-        <div className="divide-y divide-gray-100">
-          <Field label="Stake per trade" hint="Dollars spent on each copy">
-            <input
-              type="number"
-              step="0.01"
-              min="0.01"
-              max="100"
-              value={liveSettings.fixed_stake_usd}
-              onChange={(e) => handleChange("fixed_stake_usd", parseFloat(e.target.value))}
-              className={inputClass}
-            />
-          </Field>
-          <Field label="Max open exposure" hint="Cap across all open copies">
-            <input
-              type="number"
-              step="1"
-              min="1"
-              max="1000"
-              value={liveSettings.max_open_exposure_usd}
-              onChange={(e) => handleChange("max_open_exposure_usd", parseFloat(e.target.value))}
-              className={inputClass}
-            />
-          </Field>
-          <Field label="Max price difference" hint="Skip if the US price has moved more than this, in cents">
-            <input
-              type="number"
-              step="0.1"
-              min="0"
-              max="10"
-              value={liveSettings.max_price_difference_cents}
-              onChange={(e) => handleChange("max_price_difference_cents", parseFloat(e.target.value))}
-              className={inputClass}
-            />
-          </Field>
-          <Field label="Max signal age" hint="Ignore a source trade older than this, in seconds">
-            <input
-              type="number"
-              step="1"
-              min="15"
-              max="600"
-              value={liveSettings.max_signal_age_seconds}
-              onChange={(e) => handleChange("max_signal_age_seconds", parseInt(e.target.value, 10))}
-              className={inputClass}
-            />
-          </Field>
-        </div>
-      </Card>
+      <div className="mb-4 flex gap-1 rounded-lg bg-gray-100 p-1 w-fit">
+        <button
+          type="button"
+          onClick={() => setActiveTab("live")}
+          className={`rounded-md px-3 py-1.5 text-sm font-medium ${
+            activeTab === "live" ? "bg-white text-gray-900 shadow-sm" : "text-gray-600 hover:text-gray-900"
+          }`}
+        >
+          Live trading
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("paper")}
+          className={`rounded-md px-3 py-1.5 text-sm font-medium ${
+            activeTab === "paper" ? "bg-white text-gray-900 shadow-sm" : "text-gray-600 hover:text-gray-900"
+          }`}
+        >
+          Paper trading
+        </button>
+      </div>
 
-      <Card title="When to copy">
-        <div className="space-y-4">
-          <label className="flex items-start gap-3">
-            <input
-              type="checkbox"
-              checked={liveSettings.copy_source_exits}
-              onChange={(e) => handleChange("copy_source_exits", e.target.checked)}
-              className="mt-1"
-            />
-            <span>
-              <span className="block text-sm font-medium text-gray-900">Copy source exits</span>
-              <span className="text-sm text-gray-500">Close a copied position when that wallet sells it.</span>
-            </span>
-          </label>
-          <label className="flex items-start gap-3">
-            <input
-              type="checkbox"
-              checked={liveSettings.price_recovery_monitoring_enabled}
-              onChange={(e) => handleChange("price_recovery_monitoring_enabled", e.target.checked)}
-              className="mt-1"
-            />
-            <span>
-              <span className="block text-sm font-medium text-gray-900">Keep watching price</span>
-              <span className="text-sm text-gray-500">
-                If the first quote is too far away, keep checking until the signal expires.
-              </span>
-            </span>
-          </label>
-        </div>
-        <div className="mt-6">
-          <Button onClick={handleSave} disabled={saving}>
-            {saving ? "Saving…" : "Save settings"}
-          </Button>
-        </div>
-      </Card>
+      {activeTab === "live" && (
+        <>
+          <Card
+            title="Live copy size"
+            description="Used when live trading is on. This is real money."
+          >
+            <div className="divide-y divide-gray-100">
+              <Field label="Stake per trade" hint="Dollars spent on each live copy">
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max="100"
+                  value={settings.fixed_stake_usd}
+                  onChange={(e) => handleChange("fixed_stake_usd", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Max open exposure" hint="Cap across all open live copies">
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  max="1000"
+                  value={settings.max_open_exposure_usd}
+                  onChange={(e) => handleChange("max_open_exposure_usd", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Max price difference" hint="Skip if the US price has moved more than this, in cents">
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="10"
+                  value={settings.max_price_difference_cents}
+                  onChange={(e) => handleChange("max_price_difference_cents", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Max signal age" hint="Ignore a source trade older than this, in seconds">
+                <input
+                  type="number"
+                  step="1"
+                  min="15"
+                  max="600"
+                  value={settings.max_signal_age_seconds}
+                  onChange={(e) => handleChange("max_signal_age_seconds", parseInt(e.target.value, 10))}
+                  className={inputClass}
+                />
+              </Field>
+            </div>
+          </Card>
+
+          <Card title="When to copy">
+            <div className="space-y-4">
+              <label className="flex items-start gap-3">
+                <input
+                  type="checkbox"
+                  checked={settings.copy_source_exits}
+                  onChange={(e) => handleChange("copy_source_exits", e.target.checked)}
+                  className="mt-1"
+                />
+                <span>
+                  <span className="block text-sm font-medium text-gray-900">Copy source exits</span>
+                  <span className="text-sm text-gray-500">Close a copied position when that wallet sells it.</span>
+                </span>
+              </label>
+              <label className="flex items-start gap-3">
+                <input
+                  type="checkbox"
+                  checked={settings.price_recovery_monitoring_enabled}
+                  onChange={(e) => handleChange("price_recovery_monitoring_enabled", e.target.checked)}
+                  className="mt-1"
+                />
+                <span>
+                  <span className="block text-sm font-medium text-gray-900">Keep watching price</span>
+                  <span className="text-sm text-gray-500">
+                    If the first quote is too far away, keep checking until the signal expires.
+                  </span>
+                </span>
+              </label>
+            </div>
+            <div className="mt-6">
+              <Button onClick={handleSaveLive} disabled={saving}>
+                {saving ? "Saving…" : "Save live settings"}
+              </Button>
+            </div>
+          </Card>
+        </>
+      )}
+
+      {activeTab === "paper" && (
+        <Card
+          title="Paper copy size"
+          description="Used only while live trading is off. Does not spend real money."
+        >
+          <div className="divide-y divide-gray-100">
+            <Field label="Stake per trade" hint="Simulated dollars on each paper copy">
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                max="100"
+                value={settings.paper_fixed_stake_usd ?? 5}
+                onChange={(e) => handleChange("paper_fixed_stake_usd", parseFloat(e.target.value))}
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Max open exposure" hint="Cap across open paper copies">
+              <input
+                type="number"
+                step="1"
+                min="1"
+                max="1000"
+                value={settings.paper_max_open_exposure_usd ?? 50}
+                onChange={(e) => handleChange("paper_max_open_exposure_usd", parseFloat(e.target.value))}
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Max price difference" hint="Skip if the US price has moved more than this, in cents">
+              <input
+                type="number"
+                step="0.1"
+                min="0"
+                max="10"
+                value={settings.paper_max_price_difference_cents ?? 5}
+                onChange={(e) => handleChange("paper_max_price_difference_cents", parseFloat(e.target.value))}
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Max signal age" hint="Ignore a source trade older than this, in seconds">
+              <input
+                type="number"
+                step="1"
+                min="15"
+                max="600"
+                value={settings.paper_max_signal_age_seconds ?? 180}
+                onChange={(e) => handleChange("paper_max_signal_age_seconds", parseInt(e.target.value, 10))}
+                className={inputClass}
+              />
+            </Field>
+          </div>
+          <div className="mt-6">
+            <Button onClick={handleSavePaper} disabled={saving}>
+              {saving ? "Saving…" : "Save paper settings"}
+            </Button>
+          </div>
+        </Card>
+      )}
     </Page>
   );
 }

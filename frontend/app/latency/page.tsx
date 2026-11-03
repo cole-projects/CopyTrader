@@ -76,7 +76,7 @@ export default function LatencyPage() {
 
   if (loading) {
     return (
-      <Page title="Activity">
+      <Page title="Latency Lab">
         <p className="text-sm text-gray-500">Loading…</p>
       </Page>
     );
@@ -91,7 +91,7 @@ export default function LatencyPage() {
     : decisions;
 
   return (
-    <Page title="Activity" subtitle="Live fill times and why copies were skipped">
+    <Page title="Latency Lab" subtitle="Live fill times and why copies were skipped">
       <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Stat label="Median fill" value={formatMs(fullFill?.median_ms)} hint="Detection to confirmed fill" />
         <Stat label="Mean fill" value={formatMs(fullFill?.mean_ms)} />
