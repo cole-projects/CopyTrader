@@ -7,8 +7,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "backend"))
 
 from app.database import SessionLocal
 from app.config import read_execution_mode
+from app.models.order import Position
 from app.models.settings import StrategySettings
 from app.models.trader import TrackedTrader
+from app.services.position_closer import close_positions
 from monitor import SourceTradeMonitor
 from matcher import MarketMatcher
 from risk import RiskEngine
@@ -20,6 +22,40 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s"
 )
 logger = logging.getLogger(__name__)
+
+
+def handle_source_exit(db, event, wallet, us_market_id, execution_mode) -> None:
+    """The source sold. Close what we hold from that trader in that market. Never sell what we don't hold."""
+    label = f"  ✗ SELL {event['quantity']} @ ${event.get('price')} ({event.get('outcome')})"
+    strategy = db.query(StrategySettings).filter_by(id="singleton").first()
+    if strategy is not None and strategy.copy_source_exits is False:
+        logger.info(f"{label} → SOURCE_EXIT_COPY_OFF")
+        return
+
+    held = db.query(Position).filter_by(
+        source_trader_wallet=wallet,
+        us_market_id=us_market_id,
+        outcome=event.get("outcome"),
+        status="OPEN",
+    ).all()
+    if not held:
+        logger.info(f"{label} → SOURCE_EXIT_NOT_HELD")
+        return
+
+    if any(p.is_live for p in held) and not execution_mode.allows_live_orders:
+        logger.warning(f"{label} → SOURCE_EXITED, but live trading is off so the real position was not sold")
+        held = [p for p in held if not p.is_live]
+        if not held:
+            return
+
+    for result in close_positions(db, held):
+        if result["status"].startswith("closed"):
+            logger.info(
+                f"  ✓ Source exited → closed {result['market']} "
+                f"[{'LIVE' if result['live'] else 'PAPER'}] P&L ${result['pnl']:.2f}"
+            )
+        else:
+            logger.warning(f"  ⚠ Source exited → {result['market']} still open: {result.get('error')}")
 
 
 def main():
@@ -120,6 +156,10 @@ def main():
                             f"${source_price} ({outcome}) "
                             f"→ NO_MARKET_MATCH"
                         )
+                        continue
+
+                    if (event.get("side") or "").upper() == "SELL":
+                        handle_source_exit(db, event, test_wallet, verified.us_market_id, execution_mode)
                         continue
 
                     quote = executable_outcome_price(

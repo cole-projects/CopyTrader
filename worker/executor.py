@@ -364,6 +364,9 @@ class LiveExecutor:
         if not mode.allows_live_orders:
             logger.error("Refusing live order because paper mode is on or live trading is off.")
             return None
+        if (side or "").upper() != "BUY":
+            logger.error("Refusing live sell order. Exits go through the close-position path only.")
+            return None
 
         key_id = (settings.polymarket_key_id or "").strip()
         secret = (settings.polymarket_secret_key or "").strip()
