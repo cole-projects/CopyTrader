@@ -10,4 +10,4 @@ COPY backend backend
 COPY worker worker
 
 WORKDIR /app/worker
-CMD ["python", "main.py"]
+CMD ["sh", "-c", "cd /app/backend && alembic upgrade head && cd /app/worker && exec python main.py"]
