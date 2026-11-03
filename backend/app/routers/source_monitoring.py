@@ -1,0 +1,233 @@
+"""
+Source wallet monitoring and trade detection.
+"""
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+from datetime import datetime
+from uuid import uuid4
+from typing import Optional
+import logging
+
+from app.database import get_db
+from app.models.trader import TrackedTrader, TraderCursor
+from app.models.signal import SourceTradeEvent
+from app.adapters.polymarket_client import PolymarketClient
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/source", tags=["source_monitoring"])
+
+
+@router.post("/traders/add")
+async def add_tracked_trader(
+    wallet_address: str,
+    nickname: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """Add a new trader to monitor."""
+    try:
+        # Check if already tracked
+        existing = db.query(TrackedTrader).filter_by(wallet_address=wallet_address).first()
+        if existing:
+            return {"status": "ok", "message": "Trader already tracked", "wallet": wallet_address}
+
+        trader = TrackedTrader(
+            wallet_address=wallet_address,
+            nickname=nickname,
+            platform="polymarket_international",
+            is_active=True,
+        )
+        db.add(trader)
+
+        # Initialize cursor for this trader
+        cursor = TraderCursor(
+            wallet_address=wallet_address,
+            last_processed_timestamp=None,
+            cursor=None,
+        )
+        db.add(cursor)
+        db.commit()
+
+        logger.info(f"Added trader: {wallet_address}")
+        return {
+            "status": "ok",
+            "message": "Trader added and monitoring started",
+            "wallet": wallet_address,
+        }
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Error adding trader: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.get("/traders")
+async def list_tracked_traders(
+    active_only: bool = True,
+    db: Session = Depends(get_db),
+):
+    """List all tracked traders."""
+    query = db.query(TrackedTrader)
+    if active_only:
+        query = query.filter_by(is_active=True)
+
+    traders = query.all()
+    return {
+        "count": len(traders),
+        "traders": [
+            {
+                "wallet": t.wallet_address,
+                "nickname": t.nickname,
+                "is_active": t.is_active,
+                "last_seen": t.last_seen_event_time.isoformat() if t.last_seen_event_time else None,
+            }
+            for t in traders
+        ],
+    }
+
+
+@router.post("/traders/{wallet_address}/remove")
+async def remove_tracked_trader(
+    wallet_address: str,
+    db: Session = Depends(get_db),
+):
+    """Stop monitoring a trader."""
+    try:
+        trader = db.query(TrackedTrader).filter_by(wallet_address=wallet_address).first()
+        if not trader:
+            return {"status": "error", "message": "Trader not found"}
+
+        trader.is_active = False
+        db.commit()
+
+        logger.info(f"Removed trader: {wallet_address}")
+        return {"status": "ok", "message": "Trader removed from monitoring"}
+    except Exception as e:
+        db.rollback()
+        return {"status": "error", "message": str(e)}
+
+
+@router.post("/detect-trades")
+async def detect_new_trades(db: Session = Depends(get_db)):
+    """
+    Poll all tracked traders for new trades.
+    This is called by the worker process.
+    """
+    client = PolymarketClient()
+    detected_count = 0
+
+    try:
+        # Get all active traders
+        traders = db.query(TrackedTrader).filter_by(is_active=True).all()
+
+        for trader in traders:
+            # Get cursor for this trader
+            cursor_record = db.query(TraderCursor).filter_by(
+                wallet_address=trader.wallet_address
+            ).first()
+
+            # Fetch new trades
+            result = await client.get_wallet_trades(
+                wallet_address=trader.wallet_address,
+                limit=50,
+                cursor=cursor_record.cursor if cursor_record else None,
+            )
+
+            trades = result.get("trades", [])
+            next_cursor = result.get("next_cursor")
+
+            # Process each trade
+            for trade in trades:
+                # Check if we already recorded this trade
+                existing = db.query(SourceTradeEvent).filter_by(
+                    source_trader_wallet=trader.wallet_address,
+                    international_market_id=trade.get("market_id"),
+                    source_timestamp=datetime.fromisoformat(trade.get("timestamp", "").replace("Z", "+00:00")),
+                ).first()
+
+                if existing:
+                    continue
+
+                # Create new source trade event
+                event = SourceTradeEvent(
+                    id=str(uuid4()),
+                    source_trader_wallet=trader.wallet_address,
+                    international_market_id=trade.get("market_id"),
+                    outcome=f"outcome_{trade.get('outcome_index', 0)}",
+                    side=trade.get("side", "BUY").upper(),
+                    quantity=trade.get("quantity", 0),
+                    price=trade.get("price", 0),
+                    source_timestamp=datetime.fromisoformat(
+                        trade.get("timestamp", "").replace("Z", "+00:00")
+                    ),
+                    first_detected_at=datetime.utcnow(),
+                )
+                db.add(event)
+                detected_count += 1
+
+                logger.info(
+                    f"Detected trade from {trader.wallet_address}: "
+                    f"{trade.get('side')} {trade.get('quantity')} @ {trade.get('price')}"
+                )
+
+            # Update cursor
+            if cursor_record:
+                cursor_record.cursor = next_cursor
+                cursor_record.last_processed_timestamp = datetime.utcnow()
+            else:
+                cursor_record = TraderCursor(
+                    wallet_address=trader.wallet_address,
+                    cursor=next_cursor,
+                    last_processed_timestamp=datetime.utcnow(),
+                )
+                db.add(cursor_record)
+
+            # Update trader last seen
+            if trades:
+                trader.last_seen_event_time = datetime.utcnow()
+
+            db.commit()
+
+        return {
+            "status": "ok",
+            "traders_checked": len(traders),
+            "new_trades_detected": detected_count,
+        }
+
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Error detecting trades: {e}")
+        return {"status": "error", "message": str(e), "detected": 0}
+    finally:
+        client.close()
+
+
+@router.get("/events")
+async def get_source_events(
+    wallet_address: Optional[str] = None,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
+    """Get detected source trade events."""
+    query = db.query(SourceTradeEvent)
+
+    if wallet_address:
+        query = query.filter_by(source_trader_wallet=wallet_address)
+
+    events = query.order_by(SourceTradeEvent.source_timestamp.desc()).limit(limit).all()
+
+    return {
+        "count": len(events),
+        "events": [
+            {
+                "id": e.id,
+                "trader": e.source_trader_wallet,
+                "market_id": e.international_market_id,
+                "outcome": e.outcome,
+                "side": e.side,
+                "quantity": e.quantity,
+                "price": e.price,
+                "source_timestamp": e.source_timestamp.isoformat() if e.source_timestamp else None,
+                "detected_at": e.first_detected_at.isoformat() if e.first_detected_at else None,
+            }
+            for e in events
+        ],
+    }

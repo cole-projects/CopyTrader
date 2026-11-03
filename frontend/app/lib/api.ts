@@ -1,0 +1,376 @@
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_URL ??
+  (process.env.NODE_ENV === "production" ? "" : "http://localhost:8000");
+
+export interface Position {
+  id: string;
+  market: string;
+  outcome: string;
+  side: string;
+  quantity: number;
+  entry_price: number;
+  entry_cost: number;
+  current_price: number;
+  current_value: number;
+  unrealized_pnl: number;
+  opened_at: string;
+}
+
+export interface ClosedPosition extends Position {
+  pnl_percent: number;
+  closed_at: string;
+}
+
+export interface PortfolioSummary {
+  open_positions: number;
+  closed_positions: number;
+  total_trades_executed: number;
+  total_cost_open: number;
+  total_value_open: number;
+  unrealized_pnl: number;
+  unrealized_pnl_percent: number;
+  realized_pnl: number;
+  total_pnl: number;
+}
+
+export interface Exposure {
+  total_exposure: number;
+  positions_value: number;
+  position_count: number;
+  reserved_in_orders: number;
+  pending_order_count: number;
+  max_allowed: number;
+  remaining_capacity: number;
+  utilization_percent: number;
+}
+
+export interface StrategySettings {
+  fixed_stake_usd: number;
+  max_open_exposure_usd: number;
+  max_price_difference_cents: number;
+  max_signal_age_seconds: number;
+  paper_mode: boolean;
+  live_trading_enabled: boolean;
+  automation_paused: boolean;
+  price_recovery_monitoring_enabled?: boolean;
+  copy_source_exits?: boolean;
+}
+
+export interface RiskDecision {
+  id: string;
+  status: string;
+  reason_code: string | null;
+  outcome: string;
+  source_price: number;
+  max_executable_price: number | null;
+  checked_at: string | null;
+  diagnostic_log: string | null;
+}
+
+// Positions API
+export async function getOpenPositions(): Promise<Position[]> {
+  const res = await fetch(`${API_BASE}/api/positions/`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch positions");
+  const data = await res.json();
+  return data.positions || [];
+}
+
+export async function getClosedPositions(): Promise<ClosedPosition[]> {
+  const res = await fetch(`${API_BASE}/api/positions/history`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch history");
+  const data = await res.json();
+  return data.closed_positions || [];
+}
+
+export async function getPortfolioSummary(): Promise<PortfolioSummary> {
+  const res = await fetch(`${API_BASE}/api/positions/summary/portfolio`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch portfolio");
+  const data = await res.json();
+  return data.summary;
+}
+
+export async function closePosition(
+  positionId: string,
+  currentPrice: number
+): Promise<{ pnl: number; pnl_percent: number }> {
+  const res = await fetch(`${API_BASE}/api/positions/${positionId}/close`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ current_price: currentPrice }),
+  });
+  if (!res.ok) throw new Error("Failed to close position");
+  const data = await res.json();
+  return data.result;
+}
+
+// Diagnostics API
+export async function getExposure(): Promise<Exposure> {
+  const res = await fetch(`${API_BASE}/api/diagnostics/exposure`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch exposure");
+  const data = await res.json();
+  return data;
+}
+
+export interface TrackedTrader {
+  wallet: string;
+  nickname: string | null;
+  is_active: boolean;
+  last_seen: string | null;
+}
+
+export async function getTrackedTraders(): Promise<TrackedTrader[]> {
+  const res = await fetch(`${API_BASE}/api/source/traders`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to load tracked traders");
+  const data = await res.json();
+  return data.traders || [];
+}
+
+export async function addTrackedTrader(walletAddress: string): Promise<string> {
+  const query = new URLSearchParams({ wallet_address: walletAddress.trim() });
+  const res = await fetch(`${API_BASE}/api/source/traders/add?${query}`, { method: "POST" });
+  const data = await res.json();
+  if (!res.ok || data.status === "error") {
+    throw new Error(data.message || "Failed to add trader");
+  }
+  return data.message || "Trader added";
+}
+
+export async function getStrategySettings(): Promise<StrategySettings> {
+  const res = await fetch(`${API_BASE}/api/diagnostics/strategy-settings`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch settings");
+  const data = await res.json();
+  return data.settings;
+}
+
+export async function updateStrategySettings(
+  settings: Partial<StrategySettings>
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/diagnostics/strategy-settings`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(settings),
+  });
+  if (!res.ok) throw new Error("Failed to update settings");
+}
+
+export interface LiveLatencySummary {
+  median_ms: number | null;
+  mean_ms: number | null;
+  p95_ms: number | null;
+  sample_count: number;
+}
+
+export interface LiveLatencyStats {
+  paper_mode: boolean;
+  live_trading_enabled: boolean;
+  live_full_fill: LiveLatencySummary;
+  live_first_fill: LiveLatencySummary;
+  avg_source_to_fill_cents: number | null;
+  message: string;
+}
+
+export async function getLiveLatencyStats(): Promise<LiveLatencyStats> {
+  const res = await fetch(`${API_BASE}/api/latency/stats`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch live latency stats");
+  return res.json();
+}
+
+export async function getRiskDecisions(): Promise<RiskDecision[]> {
+  const res = await fetch(`${API_BASE}/api/diagnostics/risk-decisions`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch risk decisions");
+  const data = await res.json();
+  return data.decisions || [];
+}
+
+export async function getSkippedSignals(): Promise<{
+  total_skipped: number;
+  by_reason: Record<string, number>;
+}> {
+  const res = await fetch(`${API_BASE}/api/diagnostics/risk-decisions/skipped`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch skipped signals");
+  const data = await res.json();
+  return data;
+}
+
+// Account Actions
+export async function closeAllPositions(): Promise<{
+  closed: number;
+  total_attempted: number;
+  results: any[];
+}> {
+  const res = await fetch(`${API_BASE}/api/account/close-all`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error("Failed to close all positions");
+  const data = await res.json();
+  return data;
+}
+
+export async function pauseAutomation(): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/account/pause-automation`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error("Failed to pause automation");
+}
+
+export async function resumeAutomation(): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/account/resume-automation`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error("Failed to resume automation");
+}
+
+export async function emergencyStop(): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/account/emergency-stop`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error("Failed to trigger emergency stop");
+}
+
+export async function getBalance(): Promise<{
+  balance: number | null;
+  available_funds: number | null;
+  mode: string;
+  connected: boolean;
+  keys_configured: boolean;
+  live_trading: boolean;
+  connection_error: string | null;
+}> {
+  const res = await fetch(`${API_BASE}/api/account/balance`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch balance");
+  const data = await res.json();
+  return data;
+}
+
+export async function getPendingOrders(): Promise<{
+  count: number;
+  pending_orders: any[];
+}> {
+  const res = await fetch(`${API_BASE}/api/account/pending-orders`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch pending orders");
+  const data = await res.json();
+  return data;
+}
+
+// Paper Trading API
+export async function getPaperPositions(): Promise<Position[]> {
+  const res = await fetch(`${API_BASE}/api/paper/positions`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch paper positions");
+  const data = await res.json();
+  return data.positions || [];
+}
+
+export async function getPaperPortfolioSummary(): Promise<PortfolioSummary> {
+  const res = await fetch(`${API_BASE}/api/paper/portfolio-summary`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch paper portfolio");
+  const data = await res.json();
+  return data;
+}
+
+export async function getPaperBalance(): Promise<{
+  current_balance: number;
+  initial_balance: number;
+  available_funds: number;
+  test_wallet: string;
+  mode: string;
+}> {
+  const res = await fetch(`${API_BASE}/api/paper/balance`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to fetch paper balance");
+  const data = await res.json();
+  return data;
+}
+
+export async function setupPaperAccount(
+  wallet: string,
+  initialBalance: number
+): Promise<void> {
+  const res = await fetch(
+    `${API_BASE}/api/paper/account/setup?wallet=${encodeURIComponent(wallet)}&initial_balance=${initialBalance}`,
+    {
+      method: "POST",
+    }
+  );
+  if (!res.ok) throw new Error("Failed to setup paper account");
+}
+
+export async function openPaperPosition(
+  market: string,
+  outcome: string,
+  side: string,
+  quantity: number,
+  entryPrice: number
+): Promise<{ position_id: string }> {
+  const res = await fetch(`${API_BASE}/api/paper/position/open`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      market,
+      outcome,
+      side,
+      quantity,
+      entry_price: entryPrice,
+    }),
+  });
+  if (!res.ok) throw new Error("Failed to open paper position");
+  const data = await res.json();
+  return data;
+}
+
+export async function closePaperPosition(
+  positionId: string,
+  exitPrice: number
+): Promise<{ pnl: number }> {
+  const res = await fetch(`${API_BASE}/api/paper/position/${positionId}/close`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ exit_price: exitPrice }),
+  });
+  if (!res.ok) throw new Error("Failed to close paper position");
+  const data = await res.json();
+  return data;
+}
+
+export async function closeAllPaperPositions(): Promise<{
+  closed: number;
+  total_pnl: number;
+}> {
+  const res = await fetch(`${API_BASE}/api/paper/close-all`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error("Failed to close all paper positions");
+  const data = await res.json();
+  return data;
+}
+
+export async function resetPaperAccount(): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/paper/reset`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error("Failed to reset paper account");
+}

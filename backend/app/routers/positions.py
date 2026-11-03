@@ -1,0 +1,179 @@
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+from app.database import get_db
+from app.models.order import Position, Fill
+
+router = APIRouter(prefix="/api/positions", tags=["positions"])
+
+
+@router.get("/")
+async def list_open_positions(db: Session = Depends(get_db)):
+    """List all open positions."""
+    positions = db.query(Position).filter_by(status="OPEN").all()
+
+    return {
+        "count": len(positions),
+        "positions": [
+            {
+                "id": p.id,
+                "trader_wallet": p.source_trader_wallet,
+                "market": p.us_market_id,
+                "outcome": p.outcome,
+                "side": p.side,
+                "quantity": p.quantity_held,
+                "entry_price": p.entry_price,
+                "entry_cost": p.entry_cost_usd,
+                "current_price": p.current_price,
+                "current_value": p.current_value_usd,
+                "unrealized_pnl": (p.current_value_usd - p.entry_cost_usd)
+                if p.current_value_usd
+                else 0,
+                "opened_at": p.opened_at.isoformat() if p.opened_at else None,
+            }
+            for p in positions
+        ],
+    }
+
+
+@router.get("/history")
+async def position_history(db: Session = Depends(get_db)):
+    """Get closed positions (trade history)."""
+    closed = db.query(Position).filter_by(status="CLOSED").all()
+
+    return {
+        "count": len(closed),
+        "closed_positions": [
+            {
+                "id": p.id,
+                "market": p.us_market_id,
+                "outcome": p.outcome,
+                "side": p.side,
+                "quantity": p.quantity_held,
+                "entry_price": p.entry_price,
+                "entry_cost": p.entry_cost_usd,
+                "exit_price": p.current_price,
+                "exit_value": p.current_value_usd,
+                "pnl": p.pnl_usd,
+                "pnl_percent": (p.pnl_usd / p.entry_cost_usd * 100)
+                if p.entry_cost_usd and p.entry_cost_usd > 0
+                else 0,
+                "opened_at": p.opened_at.isoformat() if p.opened_at else None,
+                "closed_at": p.closed_at.isoformat() if p.closed_at else None,
+            }
+            for p in closed
+        ],
+    }
+
+
+@router.get("/{position_id}")
+async def get_position(position_id: str, db: Session = Depends(get_db)):
+    """Get details of a specific position."""
+    position = db.query(Position).filter_by(id=position_id).first()
+
+    if not position:
+        return {"status": "not_found", "message": f"Position {position_id} not found"}
+
+    # Get associated fills
+    fills = (
+        db.query(Fill).filter_by(order_request_id=position_id).all()
+    )  # Simplified; real impl would use order_request_id
+
+    return {
+        "status": "ok",
+        "position": {
+            "id": position.id,
+            "market": position.us_market_id,
+            "outcome": position.outcome,
+            "side": position.side,
+            "quantity": position.quantity_held,
+            "entry_price": position.entry_price,
+            "entry_cost": position.entry_cost_usd,
+            "current_price": position.current_price,
+            "current_value": position.current_value_usd,
+            "pnl": position.pnl_usd,
+            "status": position.status,
+            "opened_at": position.opened_at.isoformat() if position.opened_at else None,
+            "closed_at": position.closed_at.isoformat() if position.closed_at else None,
+        },
+        "fills": [
+            {
+                "fill_id": f.id,
+                "quantity": f.quantity,
+                "price": f.fill_price,
+                "amount": f.fill_amount_usd,
+                "timestamp": f.filled_at.isoformat() if f.filled_at else None,
+            }
+            for f in fills
+        ],
+    }
+
+
+@router.post("/{position_id}/close")
+async def close_position(position_id: str, current_price: float, db: Session = Depends(get_db)):
+    """Close a position (simulate exit order)."""
+    position = db.query(Position).filter_by(id=position_id).first()
+
+    if not position:
+        return {"status": "not_found", "message": f"Position {position_id} not found"}
+
+    if position.status != "OPEN":
+        return {
+            "status": "error",
+            "message": f"Position is {position.status}, not OPEN",
+        }
+
+    # Simple exit: sell at current price
+    exit_value = position.quantity_held * current_price
+    pnl = exit_value - position.entry_cost_usd
+
+    position.status = "CLOSED"
+    position.current_price = current_price
+    position.current_value_usd = exit_value
+    position.pnl_usd = pnl
+    position.closed_at = __import__("datetime").datetime.utcnow()
+
+    db.commit()
+
+    return {
+        "status": "ok",
+        "message": f"Position {position_id} closed",
+        "result": {
+            "exit_price": current_price,
+            "exit_value": exit_value,
+            "entry_cost": position.entry_cost_usd,
+            "pnl": pnl,
+            "pnl_percent": (pnl / position.entry_cost_usd * 100)
+            if position.entry_cost_usd > 0
+            else 0,
+        },
+    }
+
+
+@router.get("/summary/portfolio")
+async def portfolio_summary(db: Session = Depends(get_db)):
+    """Get overall portfolio summary."""
+    open_positions = db.query(Position).filter_by(status="OPEN").all()
+    closed_positions = db.query(Position).filter_by(status="CLOSED").all()
+
+    total_cost = sum(p.entry_cost_usd or 0 for p in open_positions)
+    total_value = sum(p.current_value_usd or 0 for p in open_positions)
+    unrealized_pnl = total_value - total_cost
+
+    realized_pnl = sum(p.pnl_usd or 0 for p in closed_positions)
+
+    return {
+        "status": "ok",
+        "summary": {
+            "open_positions": len(open_positions),
+            "closed_positions": len(closed_positions),
+            "total_trades_executed": len(open_positions) + len(closed_positions),
+            "total_cost_open": total_cost,
+            "total_value_open": total_value,
+            "unrealized_pnl": unrealized_pnl,
+            "unrealized_pnl_percent": (unrealized_pnl / total_cost * 100)
+            if total_cost > 0
+            else 0,
+            "realized_pnl": realized_pnl,
+            "total_pnl": unrealized_pnl + realized_pnl,
+        },
+    }
