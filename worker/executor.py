@@ -611,6 +611,7 @@ class LiveExecutor:
                 current_value_usd=cost,
                 pnl_usd=0.0,
                 status="OPEN",
+                is_live=True,
                 opened_at=now,
             )
         )

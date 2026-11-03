@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Column, String, Float, DateTime, Integer, Text, Index
+from sqlalchemy import Boolean, Column, String, Float, DateTime, Integer, Text, Index
 from app.database import Base
 
 
@@ -75,6 +75,7 @@ class Position(Base):
     pnl_usd = Column(Float, nullable=True)
 
     status = Column(String(50), default="OPEN")
+    is_live = Column(Boolean, default=False, nullable=False, server_default="false")
 
     opened_at = Column(DateTime)
     closed_at = Column(DateTime, nullable=True)

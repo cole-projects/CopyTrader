@@ -109,8 +109,10 @@ async def get_position(position_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/{position_id}/close")
-async def close_position(position_id: str, current_price: float, db: Session = Depends(get_db)):
-    """Close a position (simulate exit order)."""
+async def close_position(position_id: str, current_price: float | None = None, db: Session = Depends(get_db)):
+    """Close a position. Live positions are sold on Polymarket US before being marked closed."""
+    from app.services.position_closer import close_positions
+
     position = db.query(Position).filter_by(id=position_id).first()
 
     if not position:
@@ -122,29 +124,26 @@ async def close_position(position_id: str, current_price: float, db: Session = D
             "message": f"Position is {position.status}, not OPEN",
         }
 
-    # Simple exit: sell at current price
-    exit_value = position.quantity_held * current_price
-    pnl = exit_value - position.entry_cost_usd
+    if position.is_live:
+        group = db.query(Position).filter_by(status="OPEN", is_live=True, us_market_id=position.us_market_id).all()
+    else:
+        group = [position]
+    results = close_positions(db, group, paper_price=current_price)
+    mine = next((r for r in results if r["position_id"] == position_id), results[0])
 
-    position.status = "CLOSED"
-    position.current_price = current_price
-    position.current_value_usd = exit_value
-    position.pnl_usd = pnl
-    position.closed_at = __import__("datetime").datetime.utcnow()
+    if not mine["status"].startswith("closed"):
+        return {"status": "error", "message": mine.get("error", "Position is still open")}
 
-    db.commit()
-
+    entry_cost = position.entry_cost_usd or 0
     return {
         "status": "ok",
         "message": f"Position {position_id} closed",
         "result": {
-            "exit_price": current_price,
-            "exit_value": exit_value,
-            "entry_cost": position.entry_cost_usd,
-            "pnl": pnl,
-            "pnl_percent": (pnl / position.entry_cost_usd * 100)
-            if position.entry_cost_usd > 0
-            else 0,
+            "exit_price": mine["exit_price"],
+            "exit_value": position.current_value_usd,
+            "entry_cost": entry_cost,
+            "pnl": mine["pnl"],
+            "pnl_percent": (mine["pnl"] / entry_cost * 100) if entry_cost > 0 else 0,
         },
     }
 

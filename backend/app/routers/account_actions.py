@@ -11,48 +11,23 @@ router = APIRouter(prefix="/api/account", tags=["account"])
 @router.post("/close-all")
 async def close_all_positions(db: Session = Depends(get_db)):
     """Close all open positions with confirmation."""
+    from app.services.position_closer import close_positions
+
     open_positions = db.query(Position).filter_by(status="OPEN").all()
 
     if not open_positions:
         return {"status": "ok", "message": "No open positions to close", "closed": 0}
 
-    closed_count = 0
-    results = []
-
-    for position in open_positions:
-        try:
-            exit_value = position.quantity_held * (position.current_price or position.entry_price)
-            pnl = exit_value - position.entry_cost_usd
-
-            position.status = "CLOSED"
-            position.closed_at = datetime.utcnow()
-            position.current_value_usd = exit_value
-            position.pnl_usd = pnl
-
-            db.commit()
-            closed_count += 1
-            results.append(
-                {
-                    "position_id": position.id,
-                    "market": position.us_market_id,
-                    "pnl": pnl,
-                    "status": "closed",
-                }
-            )
-        except Exception as e:
-            db.rollback()
-            results.append(
-                {
-                    "position_id": position.id,
-                    "market": position.us_market_id,
-                    "status": "failed",
-                    "error": str(e),
-                }
-            )
+    results = close_positions(db, open_positions)
+    closed_count = sum(1 for r in results if r["status"].startswith("closed"))
+    still_open = len(open_positions) - closed_count
+    message = f"Closed {closed_count} of {len(open_positions)} positions"
+    if still_open:
+        message += f". {still_open} still open. See the reasons below."
 
     return {
-        "status": "ok",
-        "message": f"Closed {closed_count} positions",
+        "status": "ok" if not still_open else "partial",
+        "message": message,
         "closed": closed_count,
         "total_attempted": len(open_positions),
         "results": results,

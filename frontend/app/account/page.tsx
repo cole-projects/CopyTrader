@@ -45,6 +45,7 @@ export default function AccountPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [closeAllConfirm, setCloseAllConfirm] = useState(false);
+  const [closeNotice, setCloseNotice] = useState<string | null>(null);
   const [emergencyConfirm, setEmergencyConfirm] = useState(false);
   const [isAutomationPaused, setIsAutomationPaused] = useState(false);
 
@@ -81,8 +82,12 @@ export default function AccountPage() {
 
   const handleCloseAll = async () => {
     try {
-      await closeAllPositions();
+      const result = await closeAllPositions();
       setCloseAllConfirm(false);
+      const problems = result.results
+        .filter((r) => !String(r.status).startsWith("closed"))
+        .map((r) => `${r.market}: ${r.error}`);
+      setCloseNotice([result.message, ...problems].join("\n"));
       await fetchData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to close all positions");
@@ -145,6 +150,15 @@ export default function AccountPage() {
       {error && (
         <div className="mb-6 bg-red-50 p-4 rounded-lg border border-red-200">
           <p className="text-red-800 font-medium">{error}</p>
+        </div>
+      )}
+
+      {closeNotice && (
+        <div className="mb-6 bg-amber-50 p-4 rounded-lg border border-amber-200 flex justify-between gap-4">
+          <p className="text-amber-900 font-medium whitespace-pre-line">{closeNotice}</p>
+          <button onClick={() => setCloseNotice(null)} className="text-amber-900 text-sm underline">
+            Dismiss
+          </button>
         </div>
       )}
 

@@ -44,6 +44,40 @@ class PolymarketUSClient:
             raise PolymarketUSError(detail[:300], response.status_code)
         return response.json()
 
+    def get_positions(self, market_slug: str | None = None) -> dict:
+        path = "/v1/portfolio/positions"
+        response = httpx.get(
+            f"{API_BASE}{path}",
+            headers=self._headers("GET", path),
+            params={"market": market_slug} if market_slug else None,
+            timeout=20.0,
+        )
+        if response.status_code != 200:
+            detail = response.text.strip() or "Polymarket US rejected the request"
+            raise PolymarketUSError(detail[:300], response.status_code)
+        return response.json()
+
+    def close_position(self, market_slug: str) -> dict:
+        """POST /v1/order/close-position. Sells every contract held in that market."""
+        path = "/v1/order/close-position"
+        headers = self._headers("POST", path)
+        headers["Content-Type"] = "application/json"
+        response = httpx.post(
+            f"{API_BASE}{path}",
+            headers=headers,
+            json={
+                "marketSlug": market_slug,
+                "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_MANUAL",
+                "synchronousExecution": True,
+                "maxBlockTime": "8",
+            },
+            timeout=20.0,
+        )
+        if response.status_code != 200:
+            detail = response.text.strip() or "Polymarket US rejected the close order"
+            raise PolymarketUSError(detail[:300], response.status_code)
+        return response.json()
+
     def create_order(self, order: dict) -> dict:
         """POST /v1/orders. Caller must already have confirmed live trading is armed."""
         path = "/v1/orders"

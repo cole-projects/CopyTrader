@@ -99,13 +99,13 @@ export async function closePosition(
   positionId: string,
   currentPrice: number
 ): Promise<{ pnl: number; pnl_percent: number }> {
-  const res = await fetch(`${API_BASE}/api/positions/${positionId}/close`, {
+  const query = new URLSearchParams({ current_price: String(currentPrice) });
+  const res = await fetch(`${API_BASE}/api/positions/${positionId}/close?${query}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ current_price: currentPrice }),
   });
   if (!res.ok) throw new Error("Failed to close position");
   const data = await res.json();
+  if (data.status !== "ok") throw new Error(data.message || "Position is still open");
   return data.result;
 }
 
@@ -210,9 +210,10 @@ export async function getSkippedSignals(): Promise<{
 
 // Account Actions
 export async function closeAllPositions(): Promise<{
+  message: string;
   closed: number;
-  total_attempted: number;
-  results: any[];
+  total_attempted?: number;
+  results: { market: string; status: string; error?: string }[];
 }> {
   const res = await fetch(`${API_BASE}/api/account/close-all`, {
     method: "POST",
