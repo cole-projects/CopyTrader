@@ -15,7 +15,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "CopyTrader",
-  description: "Local copy-trading for Polymarket",
+  description: "Copy trades from public Polymarket wallets onto Polymarket US",
 };
 
 export default function RootLayout({
@@ -28,7 +28,7 @@ export default function RootLayout({
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
-      <body className="min-h-full flex flex-col bg-gray-50">
+      <body className="flex min-h-full flex-col font-sans">
         <Nav />
         <main className="flex-1">{children}</main>
       </body>
