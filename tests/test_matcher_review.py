@@ -58,6 +58,34 @@ class MatcherReviewTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result.us_market_id, US_MARKET["slug"])
 
+    def test_nba_game_maps_the_named_team_to_yes_or_no(self):
+        us = {
+            **US_MARKET,
+            "slug": "aec-nba-no-mem-2026-11-02",
+            "question": "Who will win NO Pelicans vs MEM Grizzlies?",
+            "marketSides": [
+                {"long": True, "team": {"safeName": "Pelicans", "name": "New Orleans Pelicans"}},
+                {"long": False, "team": {"safeName": "Grizzlies", "name": "Memphis Grizzlies"}},
+            ],
+        }
+        with mock.patch.object(self.matcher.sports, "match", return_value=(us, "No")), \
+             mock.patch.object(self.matcher, "_fetch_slug", return_value=us):
+            result = self.matcher.verify_and_map(
+                "0xgame", "Pelicans vs. Grizzlies", "Grizzlies", "nba-nop-mem-2026-11-02"
+            )
+        self.assertIsNotNone(result)
+        self.assertEqual(result.us_market_id, us["slug"])
+        self.assertEqual(result.outcome, "No")
+
+    def test_sports_miss_does_not_fall_through_to_title_matching(self):
+        with mock.patch.object(self.matcher.sports, "match", return_value=None), \
+             mock.patch.object(self.matcher, "_search_exact") as search:
+            result = self.matcher.verify_and_map(
+                "0xgame", "Pelicans vs. Grizzlies", "Grizzlies", "nba-nop-mem-2026-11-02"
+            )
+        self.assertIsNone(result)
+        search.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

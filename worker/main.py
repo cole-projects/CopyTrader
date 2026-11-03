@@ -24,8 +24,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def handle_source_exit(db, event, wallet, us_market_id, execution_mode) -> None:
+def handle_source_exit(db, event, wallet, us_market_id, execution_mode, outcome=None) -> None:
     """The source sold. Close what we hold from that trader in that market. Never sell what we don't hold."""
+    outcome = outcome or event.get("outcome")
     label = f"  ✗ SELL {event['quantity']} @ ${event.get('price')} ({event.get('outcome')})"
     strategy = db.query(StrategySettings).filter_by(id="singleton").first()
     if strategy is not None and strategy.copy_source_exits is False:
@@ -35,7 +36,7 @@ def handle_source_exit(db, event, wallet, us_market_id, execution_mode) -> None:
     held = db.query(Position).filter_by(
         source_trader_wallet=wallet,
         us_market_id=us_market_id,
-        outcome=event.get("outcome"),
+        outcome=outcome,
         status="OPEN",
     ).all()
     if not held:
@@ -133,15 +134,6 @@ def main():
                     outcome = event.get("outcome")
                     source_price = event.get("price")
                     source_timestamp = event.get("source_timestamp")
-                    outcome_key = normalize_outcome(outcome)
-
-                    if outcome_key is None:
-                        logger.info(
-                            f"  ✗ {event['side']} {event['quantity']} @ "
-                            f"${source_price} ({outcome}) "
-                            f"→ OUTCOME_NOT_SUPPORTED"
-                        )
-                        continue
 
                     verified = matcher.verify_and_map(
                         intl_market_id,
@@ -158,8 +150,20 @@ def main():
                         )
                         continue
 
+                    if verified.outcome:
+                        logger.info(f"  {outcome} on this game is {verified.outcome} on {verified.us_market_id}")
+                        outcome = verified.outcome
+                    outcome_key = normalize_outcome(outcome)
+                    if outcome_key is None:
+                        logger.info(
+                            f"  ✗ {event['side']} {event['quantity']} @ "
+                            f"${source_price} ({outcome}) "
+                            f"→ OUTCOME_NOT_SUPPORTED"
+                        )
+                        continue
+
                     if (event.get("side") or "").upper() == "SELL":
-                        handle_source_exit(db, event, test_wallet, verified.us_market_id, execution_mode)
+                        handle_source_exit(db, event, test_wallet, verified.us_market_id, execution_mode, outcome)
                         continue
 
                     quote = executable_outcome_price(

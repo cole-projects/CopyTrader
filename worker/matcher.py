@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import httpx
 from sqlalchemy.orm import Session
 from app.models.market import MarketMapping
+from sports import SportsMatcher, us_outcome
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,7 @@ class VerifiedMarket:
     minimum_qty: float | None
     best_bid: float | None
     best_ask: float | None
+    outcome: str | None = None  # "Yes"/"No" on US when the source bet names a team
 
 
 class MarketCatalog:
@@ -196,6 +198,7 @@ class MarketMatcher:
     def __init__(self, db: Session):
         self.db = db
         self.catalog = MarketCatalog(db)
+        self.sports = SportsMatcher(self.catalog.client)
 
     def verify_and_map(
         self,
@@ -210,6 +213,9 @@ class MarketMatcher:
         """
         if not intl_market_id:
             return None
+
+        if self.sports.handles(intl_slug):
+            return self._match_game(intl_market_id, intl_slug, intl_outcome)
 
         existing = self.db.query(MarketMapping).filter_by(
             international_market_id=intl_market_id,
@@ -252,6 +258,18 @@ class MarketMatcher:
                 f"have not been confirmed identical. Not copying until it is approved."
             )
         return None
+
+    def _match_game(self, intl_market_id: str, intl_slug: str, intl_outcome: str) -> VerifiedMarket | None:
+        found = self.sports.match(intl_market_id, intl_slug, intl_outcome)
+        if found is None:
+            return None
+        listed, outcome = found
+        market = self._fetch_slug(listed.get("slug"))
+        if not market or not is_tradable(market) or us_outcome(market, intl_outcome) != outcome:
+            return None
+        verified = self._to_verified(market)
+        verified.outcome = outcome
+        return verified
 
     def _fetch_slug(self, slug: str) -> dict | None:
         cleaned = (slug or "").strip().strip("/")
