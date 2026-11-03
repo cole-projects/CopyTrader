@@ -227,6 +227,7 @@ class MarketMatcher:
         if not title or normalize_text(title) == "unknown":
             return None
 
+        candidate = None
         if intl_slug:
             direct = self._fetch_slug(intl_slug)
             if (
@@ -234,15 +235,22 @@ class MarketMatcher:
                 and is_tradable(direct)
                 and normalize_text(identity_text(direct)) == normalize_text(title)
             ):
-                self._save_mapping(intl_market_id, intl_outcome, direct)
-                return self._to_verified(direct)
+                candidate = direct
 
-        matches = self._search_exact(title)
-        if len(matches) == 1:
-            self._save_mapping(intl_market_id, intl_outcome, matches[0])
-            return self._to_verified(matches[0])
-        if len(matches) > 1:
-            logger.info("More than one US market has this exact title; not copying")
+        if candidate is None:
+            matches = self._search_exact(title)
+            if len(matches) > 1:
+                logger.info("More than one US market has this exact title; not copying")
+                return None
+            if matches:
+                candidate = matches[0]
+
+        if candidate is not None:
+            self._save_candidate(intl_market_id, intl_outcome, candidate)
+            logger.info(
+                f"Same title on Polymarket US ({candidate.get('slug')}), but the settlement rules "
+                f"have not been confirmed identical. Not copying until it is approved."
+            )
         return None
 
     def _fetch_slug(self, slug: str) -> dict | None:
@@ -297,17 +305,19 @@ class MarketMatcher:
             confirmed.append(full)
         return confirmed
 
-    def _save_mapping(self, intl_market_id: str, outcome: str, market: dict) -> None:
+    def _save_candidate(self, intl_market_id: str, outcome: str, market: dict) -> None:
+        existing = self.db.query(MarketMapping).filter_by(international_market_id=intl_market_id).first()
+        if existing is not None:
+            return
         record = MarketMapping()
         record.international_market_id = intl_market_id
         record.us_market_id = market.get("slug")
         record.event_name = identity_text(market)
         record.outcome = outcome
-        record.is_verified = True
-        record.verification_notes = "Exact US question match"
-        self.db.merge(record)
+        record.is_verified = False
+        record.verification_notes = "Same title only. Settlement rules not compared. Needs approval."
+        self.db.add(record)
         self.db.commit()
-        logger.info(f"Verified US match {intl_market_id} → {market.get('slug')}")
 
     @staticmethod
     def _to_verified(market: dict) -> VerifiedMarket:
