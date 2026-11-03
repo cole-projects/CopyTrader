@@ -133,6 +133,18 @@ export async function getTrackedTraders(): Promise<TrackedTrader[]> {
   return data.traders || [];
 }
 
+export async function removeTrackedTrader(walletAddress: string): Promise<string> {
+  const res = await fetch(
+    `${API_BASE}/api/source/traders/${encodeURIComponent(walletAddress)}/remove`,
+    { method: "POST" }
+  );
+  const data = await res.json();
+  if (!res.ok || data.status === "error") {
+    throw new Error(data.message || "Failed to remove wallet");
+  }
+  return data.message || "Wallet removed";
+}
+
 export async function addTrackedTrader(walletAddress: string): Promise<string> {
   const query = new URLSearchParams({ wallet_address: walletAddress.trim() });
   const res = await fetch(`${API_BASE}/api/source/traders/add?${query}`, { method: "POST" });

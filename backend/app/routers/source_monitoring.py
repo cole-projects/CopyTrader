@@ -27,8 +27,12 @@ async def add_tracked_trader(
     try:
         # Check if already tracked
         existing = db.query(TrackedTrader).filter_by(wallet_address=wallet_address).first()
-        if existing:
+        if existing and existing.is_active:
             return {"status": "ok", "message": "Trader already tracked", "wallet": wallet_address}
+        if existing:
+            db.query(TraderCursor).filter_by(wallet_address=wallet_address).delete()
+            db.delete(existing)
+            db.flush()
 
         trader = TrackedTrader(
             wallet_address=wallet_address,
@@ -89,17 +93,18 @@ async def remove_tracked_trader(
     wallet_address: str,
     db: Session = Depends(get_db),
 ):
-    """Stop monitoring a trader."""
+    """Stop monitoring a trader. Open positions copied from them stay open."""
     try:
         trader = db.query(TrackedTrader).filter_by(wallet_address=wallet_address).first()
         if not trader:
             return {"status": "error", "message": "Trader not found"}
 
-        trader.is_active = False
+        db.query(TraderCursor).filter_by(wallet_address=wallet_address).delete()
+        db.delete(trader)
         db.commit()
 
         logger.info(f"Removed trader: {wallet_address}")
-        return {"status": "ok", "message": "Trader removed from monitoring"}
+        return {"status": "ok", "message": "Wallet removed. It is no longer being watched."}
     except Exception as e:
         db.rollback()
         return {"status": "error", "message": str(e)}

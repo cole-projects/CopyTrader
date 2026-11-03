@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import {
   addTrackedTrader,
+  removeTrackedTrader,
   getStrategySettings,
   getTrackedTraders,
   updateStrategySettings,
@@ -29,6 +30,7 @@ export default function SettingsPage() {
   const [traders, setTraders] = useState<TrackedTrader[]>([]);
   const [traderWallet, setTraderWallet] = useState("");
   const [addingTrader, setAddingTrader] = useState(false);
+  const [removingTrader, setRemovingTrader] = useState<string | null>(null);
 
   useEffect(() => {
     const fetchSettings = async () => {
@@ -68,6 +70,23 @@ export default function SettingsPage() {
       setError(err instanceof Error ? err.message : "Failed to add trader");
     } finally {
       setAddingTrader(false);
+    }
+  };
+
+  const handleRemoveTrader = async (wallet: string) => {
+    if (!window.confirm(`Stop watching ${wallet}?\n\nAny positions already copied from this wallet stay open.`)) {
+      return;
+    }
+    setRemovingTrader(wallet);
+    setError(null);
+    try {
+      const message = await removeTrackedTrader(wallet);
+      setTraders(await getTrackedTraders());
+      setSuccess(message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove wallet");
+    } finally {
+      setRemovingTrader(null);
     }
   };
 
@@ -387,8 +406,18 @@ export default function SettingsPage() {
               ) : (
                 <ul className="space-y-3">
                   {traders.map((trader) => (
-                    <li key={trader.wallet} className="text-sm text-gray-900">
+                    <li key={trader.wallet} className="text-sm text-gray-900 flex items-center justify-between gap-3">
                       <p className="font-mono text-xs break-all">{trader.wallet}</p>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveTrader(trader.wallet)}
+                        disabled={removingTrader === trader.wallet}
+                        aria-label={`Remove ${trader.wallet}`}
+                        title="Remove wallet"
+                        className="shrink-0 w-7 h-7 rounded-full text-gray-500 hover:bg-red-100 hover:text-red-700 disabled:opacity-50 font-bold"
+                      >
+                        {removingTrader === trader.wallet ? "…" : "✕"}
+                      </button>
                     </li>
                   ))}
                 </ul>
