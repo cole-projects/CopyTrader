@@ -6,11 +6,8 @@ from app.models.order import Position, Fill
 router = APIRouter(prefix="/api/positions", tags=["positions"])
 
 
-@router.get("/")
-async def list_open_positions(db: Session = Depends(get_db)):
-    """List all open positions."""
+def _open_positions_payload(db: Session) -> dict:
     positions = db.query(Position).filter_by(status="OPEN").all()
-
     return {
         "count": len(positions),
         "positions": [
@@ -33,6 +30,18 @@ async def list_open_positions(db: Session = Depends(get_db)):
             for p in positions
         ],
     }
+
+
+@router.get("/")
+async def list_open_positions(db: Session = Depends(get_db)):
+    """List all open positions."""
+    return _open_positions_payload(db)
+
+
+@router.get("/open")
+async def list_open_positions_path(db: Session = Depends(get_db)):
+    """Same list, on a path the dashboard proxy can fetch without a slash redirect."""
+    return _open_positions_payload(db)
 
 
 @router.get("/history")

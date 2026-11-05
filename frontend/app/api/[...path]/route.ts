@@ -14,12 +14,13 @@ async function forward(request: NextRequest, ctx: RouteContext<"/api/[...path]">
   for (const name of HOP_BY_HOP) headers.delete(name);
 
   const hasBody = request.method !== "GET" && request.method !== "HEAD";
+  const body = hasBody ? await request.arrayBuffer() : undefined;
   const upstream = await fetch(url, {
     method: request.method,
     headers,
-    body: hasBody ? await request.arrayBuffer() : undefined,
+    body,
     cache: "no-store",
-    redirect: "manual",
+    redirect: "follow",
   });
 
   const responseHeaders = new Headers(upstream.headers);

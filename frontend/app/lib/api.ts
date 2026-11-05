@@ -73,7 +73,7 @@ export interface RiskDecision {
 
 // Positions API
 export async function getOpenPositions(): Promise<Position[]> {
-  const res = await fetch(`${API_BASE}/api/positions/`, {
+  const res = await fetch(`${API_BASE}/api/positions/open`, {
     cache: "no-store",
   });
   if (!res.ok) throw new Error("Failed to fetch positions");
