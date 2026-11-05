@@ -127,7 +127,28 @@ export function money(value: number | null | undefined, digits = 2) {
   return `$${Number(value).toFixed(digits)}`;
 }
 
+export function signedMoney(value: number | null | undefined, digits = 2) {
+  if (value == null || Number.isNaN(value)) return "—";
+  const amount = Number(value);
+  const formatted = `$${Math.abs(amount).toFixed(digits)}`;
+  if (amount > 0) return `+${formatted}`;
+  if (amount < 0) return `-${formatted}`;
+  return formatted;
+}
+
 export function pnlClass(value: number | null | undefined) {
   if (value == null) return "text-gray-900";
   return value >= 0 ? "text-emerald-600" : "text-red-600";
+}
+
+export function when(iso: string | null | undefined) {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }

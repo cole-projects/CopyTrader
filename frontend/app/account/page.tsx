@@ -8,16 +8,18 @@ import {
   getBalance,
   getPendingOrders,
   getStrategySettings,
+  getClosedPositions,
   closeAllPositions,
   pauseAutomation,
   resumeAutomation,
   emergencyStop,
   Position,
+  ClosedPosition,
   PortfolioSummary,
   Exposure,
   StrategySettings,
 } from "@/lib/api";
-import { Banner, Button, Card, Empty, Page, Stat, money, pnlClass } from "../components/ui";
+import { Banner, Button, Card, Empty, Page, Stat, money, signedMoney, pnlClass, when } from "../components/ui";
 
 interface Balance {
   balance: number | null;
@@ -36,6 +38,7 @@ interface PendingOrders {
 
 export default function AccountPage() {
   const [positions, setPositions] = useState<Position[]>([]);
+  const [history, setHistory] = useState<ClosedPosition[]>([]);
   const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null);
   const [exposure, setExposure] = useState<Exposure | null>(null);
   const [balance, setBalance] = useState<Balance | null>(null);
@@ -50,8 +53,9 @@ export default function AccountPage() {
 
   const fetchData = async () => {
     try {
-      const [pos, port, exp, bal, pend, sett] = await Promise.all([
+      const [pos, closed, port, exp, bal, pend, sett] = await Promise.all([
         getOpenPositions().catch(() => []),
+        getClosedPositions().catch(() => []),
         getPortfolioSummary().catch(() => null),
         getExposure().catch(() => null),
         getBalance().catch(() => null),
@@ -60,6 +64,7 @@ export default function AccountPage() {
       ]);
 
       setPositions(pos);
+      setHistory(closed.filter((row) => row.is_live !== false));
       setPortfolio(port);
       setExposure(exp);
       setBalance(bal);
@@ -176,8 +181,8 @@ export default function AccountPage() {
         <Stat label="Open positions" value={portfolio?.open_positions || 0} />
         <Stat
           label="Total P&L"
-          value={<span className={pnlClass(portfolio?.total_pnl)}>{money(portfolio?.total_pnl)}</span>}
-          hint={`Unrealized ${money(portfolio?.unrealized_pnl)}`}
+          value={<span className={pnlClass(portfolio?.total_pnl)}>{signedMoney(portfolio?.total_pnl)}</span>}
+          hint={`Unrealized ${money(portfolio?.unrealized_pnl)} · realized ${money(portfolio?.realized_pnl)}`}
         />
         <Stat
           label="Exposure"
@@ -264,7 +269,50 @@ export default function AccountPage() {
                     <td className="py-3 pr-4 text-right tabular-nums">{money(pos.entry_price, 4)}</td>
                     <td className="py-3 pr-4 text-right tabular-nums">{money(pos.current_price, 4)}</td>
                     <td className={`py-3 text-right tabular-nums font-medium ${pnlClass(pos.unrealized_pnl)}`}>
-                      {money(pos.unrealized_pnl)}
+                      {signedMoney(pos.unrealized_pnl)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <Card
+        title="Closed positions"
+        description="Settled games and copies you sold. Green is a win, red is a loss."
+      >
+        {history.length === 0 ? (
+          <Empty>No closed trades yet.</Empty>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-gray-100 text-left text-gray-500">
+                  <th className="pb-3 pr-4 font-medium">Market</th>
+                  <th className="pb-3 pr-4 font-medium">Closed</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Qty</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Entry</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Exit</th>
+                  <th className="pb-3 text-right font-medium">P&L</th>
+                </tr>
+              </thead>
+              <tbody>
+                {history.map((trade) => (
+                  <tr key={trade.id} className="border-b border-gray-100 last:border-0">
+                    <td className="py-3 pr-4">
+                      <p className="font-medium text-gray-900">{trade.market}</p>
+                      <p className="text-xs text-gray-500">{trade.outcome}</p>
+                    </td>
+                    <td className="py-3 pr-4 text-gray-700">{when(trade.closed_at)}</td>
+                    <td className="py-3 pr-4 text-right tabular-nums">
+                      {(trade.quantity || 0).toFixed(2)}
+                    </td>
+                    <td className="py-3 pr-4 text-right tabular-nums">{money(trade.entry_price, 4)}</td>
+                    <td className="py-3 pr-4 text-right tabular-nums">{money(trade.exit_price, 4)}</td>
+                    <td className={`py-3 text-right tabular-nums font-medium ${pnlClass(trade.pnl)}`}>
+                      {signedMoney(trade.pnl)}
                     </td>
                   </tr>
                 ))}

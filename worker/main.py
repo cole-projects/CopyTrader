@@ -92,9 +92,9 @@ def main():
                 held = load_us_positions()
                 if held is not None:
                     for result in reconcile_settled_live_positions(db, held):
-                        logger.info(
-                            f"  ✓ US settled {result['market']} P&L ${result['pnl']:.2f}"
-                        )
+                        pnl = result.get("pnl")
+                        extra = f" P&L ${pnl:.2f}" if pnl is not None else ""
+                        logger.info(f"  ✓ {result['status']} {result['market']}{extra}")
             except Exception:
                 logger.warning("Could not reconcile settled US positions", exc_info=True)
             strategy = db.query(StrategySettings).filter_by(id="singleton").first()

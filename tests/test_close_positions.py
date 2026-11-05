@@ -1,7 +1,9 @@
+import asyncio
 import sys
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
@@ -12,9 +14,12 @@ from sqlalchemy.orm import sessionmaker
 from app.adapters.polymarket_us import PolymarketUSError
 from app.database import Base
 from app.models.order import Fill, Position
+from app.routers.account_actions import close_all_positions
 from app.services.position_closer import (
     close_positions,
     exit_price_from_resolution,
+    is_exit_trade,
+    outcome_exit_price,
     reconcile_settled_live_positions,
 )
 
@@ -162,13 +167,75 @@ class ClosePositionTests(unittest.TestCase):
         reconcile_settled_live_positions(self.db, {}, client=FakeClient())
         self.assertEqual(p.status, "OPEN")
 
-    def test_missing_us_row_with_last_mark_near_one_settles_win(self):
+    def test_missing_us_row_uses_last_mark_when_sold(self):
         p = self.add("live", live=True, slug="gone")
+        p.current_price = 0.72
+        self.db.commit()
+        results = reconcile_settled_live_positions(self.db, {}, client=FakeClient())
+        self.assertEqual(p.status, "CLOSED")
+        self.assertAlmostEqual(p.current_price, 0.72)
+        self.assertEqual(results[0]["status"], "closed (sold on Polymarket)")
+
+    def test_polymarket_sell_closes_at_trade_price(self):
+        p = self.add("live", live=True, qty=10, entry=0.40, slug="m1")
         p.current_price = 0.99
         self.db.commit()
-        reconcile_settled_live_positions(self.db, {}, client=FakeClient())
+        sell = {
+            "type": "ACTIVITY_TYPE_TRADE",
+            "trade": {
+                "marketSlug": "m1",
+                "isAggressor": True,
+                "price": {"value": "0.70", "currency": "USD"},
+                "qtyDecimal": "10",
+                "aggressor": {
+                    "action": "ORDER_ACTION_SELL",
+                    "intent": "ORDER_INTENT_SELL_LONG",
+                    "side": "ORDER_SIDE_SELL",
+                },
+            },
+        }
+        client = FakeClient(activities=[sell])
+        results = reconcile_settled_live_positions(self.db, {}, client=client)
         self.assertEqual(p.status, "CLOSED")
-        self.assertAlmostEqual(p.current_price, 1.0)
+        self.assertAlmostEqual(p.current_price, 0.70)
+        self.assertEqual(results[0]["status"], "closed (sold on Polymarket)")
+        self.assertEqual(client.closed, [])
+
+    def test_partial_polymarket_sell_keeps_remainder_open(self):
+        p = self.add("live", live=True, qty=10, entry=0.40, slug="m1")
+        sell = {
+            "type": "ACTIVITY_TYPE_TRADE",
+            "trade": {
+                "marketSlug": "m1",
+                "isAggressor": True,
+                "price": {"value": "0.60", "currency": "USD"},
+                "aggressor": {
+                    "action": "ORDER_ACTION_SELL",
+                    "intent": "ORDER_INTENT_SELL_LONG",
+                },
+            },
+        }
+        reconcile_settled_live_positions(
+            self.db,
+            {"m1": {"netPositionDecimal": "6"}},
+            client=FakeClient(activities=[sell]),
+        )
+        self.assertEqual(p.status, "OPEN")
+        self.assertAlmostEqual(p.quantity_held, 6.0)
+        self.assertAlmostEqual(p.entry_cost_usd, 2.4)
+
+    def test_copy_buy_is_not_treated_as_a_sell(self):
+        trade = {
+            "isAggressor": True,
+            "price": {"value": "0.45", "currency": "USD"},
+            "aggressor": {
+                "action": "ORDER_ACTION_BUY",
+                "intent": "ORDER_INTENT_BUY_LONG",
+                "side": "ORDER_SIDE_BUY",
+            },
+        }
+        self.assertFalse(is_exit_trade(trade))
+        self.assertAlmostEqual(outcome_exit_price(trade, "Yes"), 0.45)
 
     def test_resolution_maps_payout_to_one_or_zero(self):
         won = {
@@ -187,6 +254,49 @@ class ClosePositionTests(unittest.TestCase):
         }
         self.assertEqual(exit_price_from_resolution(won, 8.62), 1.0)
         self.assertEqual(exit_price_from_resolution(lost, 9.25), 0.0)
+
+    def test_close_all_positions_with_nothing_open(self):
+        result = asyncio.run(close_all_positions(db=self.db))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["closed"], 0)
+        self.assertEqual(result["message"], "No open positions to close")
+
+    def test_close_all_positions_closes_every_paper_row(self):
+        self.add("paper-1", live=False, slug="p1")
+        self.add("paper-2", live=False, slug="p2")
+        result = asyncio.run(close_all_positions(db=self.db))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["closed"], 2)
+        self.assertEqual(result["total_attempted"], 2)
+        self.assertEqual(self.db.query(Position).filter_by(status="OPEN").count(), 0)
+
+    @patch("app.services.position_closer._client")
+    def test_close_all_positions_sells_each_live_market_once(self, mock_client):
+        client = FakeClient(
+            {"id": "ex-1", "executions": [fill(10, 0.45)]}, remaining=0
+        )
+        mock_client.return_value = client
+        self.add("live-a", live=True, slug="m1")
+        self.add("live-b", live=True, slug="m1")
+        self.add("live-c", live=True, slug="m2")
+        result = asyncio.run(close_all_positions(db=self.db))
+        self.assertEqual(sorted(client.closed), ["m1", "m2"])
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["closed"], 3)
+        self.assertEqual(self.db.query(Position).filter_by(status="OPEN").count(), 0)
+
+    @patch("app.services.position_closer._client")
+    def test_close_all_positions_is_partial_when_a_live_sell_fails(self, mock_client):
+        client = FakeClient(close_error=PolymarketUSError("market closed", 400))
+        mock_client.return_value = client
+        self.add("live", live=True, slug="m1")
+        self.add("paper", live=False, slug="p1")
+        result = asyncio.run(close_all_positions(db=self.db))
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["closed"], 1)
+        self.assertEqual(result["total_attempted"], 2)
+        self.assertEqual(self.db.query(Position).filter_by(id="live").one().status, "OPEN")
+        self.assertEqual(self.db.query(Position).filter_by(id="paper").one().status, "CLOSED")
 
 
 if __name__ == "__main__":

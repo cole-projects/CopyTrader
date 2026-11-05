@@ -17,9 +17,21 @@ export interface Position {
   opened_at: string;
 }
 
-export interface ClosedPosition extends Position {
+export interface ClosedPosition {
+  id: string;
+  market: string;
+  outcome: string;
+  side: string;
+  quantity: number;
+  entry_price: number;
+  entry_cost: number;
+  exit_price: number;
+  exit_value: number;
+  pnl: number;
   pnl_percent: number;
-  closed_at: string;
+  is_live?: boolean;
+  opened_at: string | null;
+  closed_at: string | null;
 }
 
 export interface PortfolioSummary {

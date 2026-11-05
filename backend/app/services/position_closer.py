@@ -204,21 +204,25 @@ def exit_price_from_resolution(resolution: dict, quantity: float) -> float | Non
     return round(price, 4)
 
 
+SELL_INTENTS = {"ORDER_INTENT_SELL_LONG", "ORDER_INTENT_SELL_SHORT"}
+SELL_ACTIONS = {"ORDER_ACTION_SELL"}
+
+
+def _activities(client, activity_type: str) -> list[dict]:
+    if client is None:
+        return []
+    try:
+        payload = client.get_activities(types=activity_type, limit=50)
+    except Exception:
+        return []
+    rows = payload.get("activities") or []
+    return [row for row in rows if isinstance(row, dict)]
+
+
 def load_resolutions(client, slugs: list[str]) -> dict[str, dict]:
     wanted = {slug for slug in slugs if slug}
-    if client is None or not wanted:
-        return {}
-    try:
-        payload = client.get_activities(
-            types="ACTIVITY_TYPE_POSITION_RESOLUTION",
-            limit=50,
-        )
-    except Exception:
-        return {}
     found: dict[str, dict] = {}
-    for activity in payload.get("activities") or []:
-        if not isinstance(activity, dict):
-            continue
+    for activity in _activities(client, "ACTIVITY_TYPE_POSITION_RESOLUTION"):
         resolution = activity.get("positionResolution") or {}
         slug = resolution.get("marketSlug")
         if slug in wanted and slug not in found:
@@ -226,45 +230,132 @@ def load_resolutions(client, slugs: list[str]) -> dict[str, dict]:
     return found
 
 
+def _our_order(trade: dict) -> dict:
+    if not trade.get("isAggressor"):
+        return {}
+    order = trade.get("aggressor")
+    if isinstance(order, dict) and (order.get("intent") or order.get("action") or order.get("side")):
+        return order
+    execution = trade.get("aggressorExecution") or {}
+    nested = execution.get("order") if isinstance(execution, dict) else None
+    return nested if isinstance(nested, dict) else {}
+
+
+def is_exit_trade(trade: dict) -> bool:
+    order = _our_order(trade)
+    intent = order.get("intent") or ""
+    action = order.get("action") or ""
+    return action in SELL_ACTIONS or intent in SELL_INTENTS
+
+
+def outcome_exit_price(trade: dict, outcome: str | None) -> float | None:
+    yes_price = _amount(trade.get("price"))
+    if yes_price is None:
+        return None
+    if _is_no(outcome):
+        return round(1 - yes_price, 4)
+    return round(yes_price, 4)
+
+
+def load_exit_prices(client, slugs: list[str], outcome_by_slug: dict[str, str | None]) -> dict[str, float]:
+    wanted = {slug for slug in slugs if slug}
+    found: dict[str, float] = {}
+    for activity in _activities(client, "ACTIVITY_TYPE_TRADE"):
+        trade = activity.get("trade") or {}
+        slug = trade.get("marketSlug")
+        if slug not in wanted or slug in found or not is_exit_trade(trade):
+            continue
+        price = outcome_exit_price(trade, outcome_by_slug.get(slug))
+        if price is not None:
+            found[slug] = price
+    return found
+
+
+def _reduce_live_position(db: Session, position: Position, remaining: float, exit_price: float, now: datetime) -> dict:
+    held = position.quantity_held or 0
+    sold = max(0.0, held - remaining)
+    if sold <= 1e-9:
+        return {
+            "position_id": position.id,
+            "market": position.us_market_id,
+            "live": True,
+            "status": "unchanged",
+        }
+    ratio = remaining / held if held else 0.0
+    db.add(
+        Fill(
+            id=str(uuid.uuid4()),
+            order_request_id=f"us_sell_{position.id}",
+            us_market_id=position.us_market_id,
+            outcome=position.outcome,
+            side="SELL",
+            quantity=sold,
+            fill_price=exit_price,
+            fill_amount_usd=sold * exit_price,
+            is_partial="yes",
+            filled_at=now,
+        )
+    )
+    position.quantity_held = remaining
+    position.entry_cost_usd = (position.entry_cost_usd or 0) * ratio
+    position.current_price = exit_price
+    position.current_value_usd = remaining * exit_price
+    return {
+        "position_id": position.id,
+        "market": position.us_market_id,
+        "live": True,
+        "exit_price": exit_price,
+        "status": "partial (sold on Polymarket)",
+    }
+
+
 def reconcile_settled_live_positions(
     db: Session,
     us_positions: dict[str, dict],
     client=None,
 ) -> list[dict]:
-    """Close live copies that Polymarket US has already settled or dropped."""
+    """Match live copies to Polymarket US after a settlement or a manual sell."""
     live = db.query(Position).filter_by(status="OPEN", is_live=True).all()
     if not live:
         return []
     client = client if client is not None else _client()
-    resolutions = load_resolutions(client, [p.us_market_id for p in live])
+    slugs = [p.us_market_id for p in live]
+    resolutions = load_resolutions(client, slugs)
+    sells = load_exit_prices(
+        client,
+        slugs,
+        {p.us_market_id: p.outcome for p in live},
+    )
     results = []
     now = datetime.utcnow()
     for position in live:
-        if _us_qty(us_positions.get(position.us_market_id)) > 1e-6:
+        us_qty = _us_qty(us_positions.get(position.us_market_id))
+        local_qty = position.quantity_held or 0
+        if us_qty + 1e-6 >= local_qty:
             continue
         resolution = resolutions.get(position.us_market_id)
         exit_price = (
-            exit_price_from_resolution(resolution, position.quantity_held or 0)
+            exit_price_from_resolution(resolution, local_qty)
             if resolution
             else None
         )
         if exit_price is None:
-            last = position.current_price
-            if last is not None and last >= 0.95:
-                exit_price = 1.0
-            elif last is not None and last <= 0.05:
-                exit_price = 0.0
-            else:
-                exit_price = last if last is not None else 0.0
-        result = _mark_closed(
-            db,
-            position,
-            exit_price,
-            f"settle_{position.us_market_id}",
-            now,
-        )
-        result["status"] = "closed (settled)"
-        results.append(result)
+            exit_price = sells.get(position.us_market_id)
+        if exit_price is None:
+            exit_price = position.current_price if position.current_price is not None else 0.0
+        if us_qty <= 1e-6:
+            label = "closed (settled)" if resolution else "closed (sold on Polymarket)"
+            result = _mark_closed(
+                db,
+                position,
+                exit_price,
+                f"us_sync_{position.us_market_id}",
+                now,
+            )
+            result["status"] = label
+            results.append(result)
+        else:
+            results.append(_reduce_live_position(db, position, us_qty, exit_price, now))
     if results:
         db.commit()
     return results

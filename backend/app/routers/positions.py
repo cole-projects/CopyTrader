@@ -58,7 +58,12 @@ async def list_open_positions_path(db: Session = Depends(get_db)):
 @router.get("/history")
 async def position_history(db: Session = Depends(get_db)):
     """Get closed positions (trade history)."""
-    closed = db.query(Position).filter_by(status="CLOSED").all()
+    closed = (
+        db.query(Position)
+        .filter_by(status="CLOSED")
+        .order_by(Position.closed_at.desc(), Position.opened_at.desc())
+        .all()
+    )
 
     return {
         "count": len(closed),
@@ -77,6 +82,7 @@ async def position_history(db: Session = Depends(get_db)):
                 "pnl_percent": (p.pnl_usd / p.entry_cost_usd * 100)
                 if p.entry_cost_usd and p.entry_cost_usd > 0
                 else 0,
+                "is_live": bool(p.is_live),
                 "opened_at": p.opened_at.isoformat() if p.opened_at else None,
                 "closed_at": p.closed_at.isoformat() if p.closed_at else None,
             }
