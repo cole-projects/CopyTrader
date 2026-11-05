@@ -391,45 +391,66 @@ class PaperBacktestTests(unittest.TestCase):
         self.assertAlmostEqual(result["trade_log"][0]["pnl"], -5.0)
         self.assertAlmostEqual(result["trade_log"][0]["exit_price"], 0.0)
 
-    def test_backtest_does_not_drop_closed_trades_for_exposure(self):
+    def _closed_game(self, i, buy_at, sell_at):
+        cid = f"0x{i:040x}"
+        buy = {
+            "source_trader_wallet": self.wallet,
+            "international_market_id": cid,
+            "outcome": "Yes",
+            "side": "BUY",
+            "quantity": 10,
+            "price": 0.5,
+            "source_timestamp": buy_at,
+            "transaction_hash": f"b{i}",
+            "slug": f"nba-game-{i}",
+            "title": f"Game {i}",
+        }
+        sell = {
+            **buy,
+            "side": "SELL",
+            "price": 1.0,
+            "source_timestamp": sell_at,
+            "transaction_hash": f"s{i}",
+        }
+        return buy, sell
+
+    def test_exposure_skips_overlapping_opens(self):
         settings = self.db.query(StrategySettings).one()
         settings.paper_fixed_stake_usd = 5.0
         settings.paper_max_open_exposure_usd = 10.0
         self.db.commit()
         trades = []
         for i in range(8):
-            cid = f"0x{i:040x}"
-            trades.append(
-                {
-                    "source_trader_wallet": self.wallet,
-                    "international_market_id": cid,
-                    "outcome": "Yes",
-                    "side": "BUY",
-                    "quantity": 10,
-                    "price": 0.5,
-                    "source_timestamp": datetime(2026, 10, 1, i, 0, 0),
-                    "transaction_hash": f"b{i}",
-                    "slug": f"nba-game-{i}",
-                    "title": f"Game {i}",
-                }
+            buy, sell = self._closed_game(
+                i, datetime(2026, 10, 1, i, 0, 0), datetime(2026, 10, 2, i, 0, 0)
             )
-            trades.append(
-                {
-                    "source_trader_wallet": self.wallet,
-                    "international_market_id": cid,
-                    "outcome": "Yes",
-                    "side": "SELL",
-                    "quantity": 10,
-                    "price": 1.0,
-                    "source_timestamp": datetime(2026, 10, 2, i, 0, 0),
-                    "transaction_hash": f"s{i}",
-                    "slug": f"nba-game-{i}",
-                    "title": f"Game {i}",
-                }
-            )
+            trades.extend([buy, sell])
         with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
             result = run_paper_backtest(self.db, self.wallet)
-        self.assertEqual(result["unique_trades"], 8)
+        # $5 stake / $10 cap → 2 open at a time. All 8 buys land before any sell.
+        self.assertEqual(result["candidates"], 8)
+        self.assertEqual(result["copied"], 2)
+        self.assertEqual(result["closed"], 2)
+        self.assertEqual(result["unique_trades"], 2)
+        self.assertEqual(result["skip_reasons"].get("max_exposure"), 6)
+
+    def test_exposure_allows_sequential_trades(self):
+        settings = self.db.query(StrategySettings).one()
+        settings.paper_fixed_stake_usd = 5.0
+        settings.paper_max_open_exposure_usd = 10.0
+        self.db.commit()
+        trades = []
+        for i in range(8):
+            buy, sell = self._closed_game(
+                i,
+                datetime(2026, 10, 1, i, 0, 0),
+                datetime(2026, 10, 1, i, 30, 0),
+            )
+            trades.extend([buy, sell])
+        with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
+            result = run_paper_backtest(self.db, self.wallet)
+        self.assertEqual(result["candidates"], 8)
+        self.assertEqual(result["copied"], 8)
         self.assertEqual(result["closed"], 8)
         self.assertNotIn("max_exposure", result["skip_reasons"] or {})
 

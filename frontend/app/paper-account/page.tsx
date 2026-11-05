@@ -200,7 +200,7 @@ export default function PaperTradingPage() {
 
       <WalletBar
         title="Backtest a wallet"
-        description="Replay the last 50 unique closed NBA/NFL moneylines and spreads at your paper stake, including games held to 0/1. This does not change the monitored wallet or open paper positions."
+        description="Replay the last 50 unique closed NBA/NFL moneylines and spreads as if you were copying them: paper stake, paper max exposure, first fill only. Overlapping games you could not have held are skipped. This does not change the monitored wallet or open paper positions."
         current={paperWallet || null}
         secondaryLabel="Backtest"
         secondaryBusyLabel="Replaying…"
@@ -208,8 +208,10 @@ export default function PaperTradingPage() {
         onSecondary={async (wallet) => {
           const result = await runPaperBacktest(wallet);
           setBacktest(result);
-          const unique = result.unique_trades ?? result.trade_log?.length ?? result.copied;
-          if (unique === 0) {
+          const candidates = result.candidates ?? result.scan?.closed_unique ?? result.unique_trades ?? result.copied;
+          const copied = result.copied ?? result.unique_trades ?? 0;
+          const exposureSkips = result.skip_reasons?.max_exposure ?? 0;
+          if (candidates === 0) {
             setSuccess(null);
             const reason = result.empty_reason;
             setWarning(
@@ -220,17 +222,18 @@ export default function PaperTradingPage() {
             return;
           }
           const pnl = result.total_pnl ?? result.realized_pnl;
-          if (unique < 50) {
+          const copiedLine = `Copied ${copied} of ${candidates} at ${money(result.stake_usd)} stake / ${money(result.max_exposure_usd)} max open: ${signedMoney(pnl)} P&L.`;
+          const exposureLine =
+            exposureSkips > 0
+              ? ` ${exposureSkips} skipped because too many were already open.`
+              : "";
+          if (candidates < 50) {
             setSuccess(null);
-            setWarning(
-              `Only ${unique} unique closed NBA/NFL trades in this wallet's history (target 50) at ${money(result.stake_usd)} stake: ${signedMoney(pnl)} P&L.`
-            );
+            setWarning(`Only ${candidates} unique closed NBA/NFL trades in this wallet's history (target 50). ${copiedLine}${exposureLine}`);
             return;
           }
           setWarning(null);
-          setSuccess(
-            `Last 50 unique closed NBA/NFL trades at ${money(result.stake_usd)} stake: ${signedMoney(pnl)} P&L.`
-          );
+          setSuccess(`Last 50 unique closed NBA/NFL trades. ${copiedLine}${exposureLine}`);
         }}
         onReset={handleResetBacktest}
       />
@@ -238,7 +241,7 @@ export default function PaperTradingPage() {
       {backtest && (
         <Card
           title="Last backtest"
-          description={`Last ${backtest.unique_trades ?? backtest.trade_log?.length ?? backtest.copied} unique closed NBA/NFL trades at your ${money(backtest.stake_usd)} stake. Always targets 50; still-open games are skipped and older closed games are pulled in.`}
+          description={`Last ${backtest.candidates ?? backtest.scan?.closed_unique ?? 50} unique closed NBA/NFL trades, copied with your paper stake and max exposure so overlapping games you could not have held are skipped.`}
           action={
             <Button variant="ghost" onClick={() => void handleResetBacktest()}>
               Reset backtest
@@ -259,16 +262,18 @@ export default function PaperTradingPage() {
               </p>
             </div>
             <div>
-              <p className="text-xs text-gray-500">Still open</p>
-              <p className="text-lg font-semibold tabular-nums">{backtest.open_positions}</p>
+              <p className="text-xs text-gray-500">Copied</p>
+              <p className="text-lg font-semibold tabular-nums">
+                {backtest.copied} / {backtest.candidates ?? backtest.scan?.closed_unique ?? backtest.unique_trades ?? backtest.copied}
+              </p>
             </div>
             <div>
-              <p className="text-xs text-gray-500">Max exposure</p>
-              <p className="text-lg font-semibold tabular-nums">{money(backtest.max_exposure_usd)}</p>
+              <p className="text-xs text-gray-500">Skipped (full)</p>
+              <p className="text-lg font-semibold tabular-nums">{backtest.skip_reasons?.max_exposure ?? 0}</p>
             </div>
           </div>
           <p className="mb-3 text-sm text-gray-500">
-            {backtest.unique_trades ?? backtest.copied} unique closed trades
+            {backtest.copied} copied of {backtest.candidates ?? backtest.unique_trades ?? backtest.copied} unique closed trades at {money(backtest.stake_usd)} / {money(backtest.max_exposure_usd)} max open
           </p>
           <div className="max-h-[36rem] overflow-auto">
             <table className="w-full text-sm">

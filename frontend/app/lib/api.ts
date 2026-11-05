@@ -208,6 +208,7 @@ export interface PaperBacktestTrade {
 export interface PaperBacktestResult {
   wallet: string;
   trades_seen: number;
+  candidates?: number;
   unique_trades?: number;
   copied: number;
   closed: number;
