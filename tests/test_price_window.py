@@ -6,7 +6,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
-from app.services.price_window import price_too_expensive, signal_age_seconds, us_quote_from_market
+from app.services.price_window import (
+    buy_quote_from_match,
+    price_too_expensive,
+    signal_age_seconds,
+    us_quote_from_market,
+)
 
 
 class PriceWindowTests(unittest.TestCase):
@@ -26,6 +31,15 @@ class PriceWindowTests(unittest.TestCase):
         self.assertEqual(us_quote_from_market({"us_price": 0.56}), 0.56)
         self.assertEqual(us_quote_from_market({"bestAskQuote": {"price": 0.41}}), 0.41)
         self.assertIsNone(us_quote_from_market({}))
+
+    def test_buy_quote_uses_yes_ask_and_no_as_one_minus_bid(self):
+        market = {
+            "bestBidQuote": {"value": "0.40"},
+            "bestAskQuote": {"value": "0.42"},
+        }
+        self.assertEqual(buy_quote_from_match((market, "Yes")), 0.42)
+        self.assertAlmostEqual(buy_quote_from_match((market, "No")), 0.60)
+        self.assertIsNone(buy_quote_from_match(({"slug": "us"}, "Yes")))
 
 
 if __name__ == "__main__":

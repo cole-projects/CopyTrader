@@ -52,3 +52,28 @@ def us_quote_from_market(market: dict | None) -> float | None:
         if parsed is not None:
             return parsed
     return None
+
+
+def buy_quote_from_match(found) -> float | None:
+    """Executable US buy price for a SportsMatcher (market, Yes/No) result."""
+    if not found:
+        return None
+    if isinstance(found, tuple):
+        market = found[0] if found else None
+        us_outcome = found[1] if len(found) > 1 else None
+    else:
+        market, us_outcome = found, None
+    if not isinstance(market, dict):
+        return None
+    if market.get("us_price") is not None:
+        return _amount(market.get("us_price"))
+    bid = _amount(market.get("bestBidQuote"))
+    ask = _amount(market.get("bestAskQuote"))
+    name = (us_outcome or "Yes").strip().casefold()
+    if name in {"no", "n"}:
+        if bid is not None:
+            return 1.0 - bid
+        return us_quote_from_market(market)
+    if ask is not None:
+        return ask
+    return us_quote_from_market(market)

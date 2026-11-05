@@ -41,6 +41,11 @@ class PaperCopyTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
+    def ok_match(self):
+        def _match(event):
+            return {"slug": "us", "us_price": event["price"]}, "Yes"
+        return _match
+
     def event(self, side="BUY", title="Hawks vs. Wizards", outcome="Hawks", cid="0xgame", slug="nba-atl-was-2026-11-04", price=0.54):
         return {
             "source_trader_wallet": self.wallet,
@@ -79,7 +84,7 @@ class PaperCopyTests(unittest.TestCase):
         result = copy_new_paper_trades(
             self.db,
             events=[self.event()],
-            match=lambda e: ({"slug": "aec-nba-atl-was-2026-11-04"}, "Yes"),
+            match=self.ok_match(),
             force=True,
         )
         self.assertEqual(result["copied"], 1)
@@ -95,7 +100,7 @@ class PaperCopyTests(unittest.TestCase):
         copy_new_paper_trades(
             self.db,
             events=[self.event(), self.event()],
-            match=lambda e: ({"slug": "us"}, "Yes"),
+            match=self.ok_match(),
             force=True,
         )
         self.assertEqual(self.db.query(PaperPosition).filter_by(status="OPEN").count(), 1)
@@ -121,7 +126,7 @@ class PaperCopyTests(unittest.TestCase):
         result = copy_new_paper_trades(
             self.db,
             events=[self.event()],
-            match=lambda e: ({"slug": "us"}, "Yes"),
+            match=self.ok_match(),
             force=True,
         )
         self.assertEqual(result["copied"], 1)
@@ -134,13 +139,13 @@ class PaperCopyTests(unittest.TestCase):
         copy_new_paper_trades(
             self.db,
             events=[self.event(side="BUY")],
-            match=lambda e: ({"slug": "us"}, "Yes"),
+            match=self.ok_match(),
             force=True,
         )
         result = copy_new_paper_trades(
             self.db,
             events=[self.event(side="SELL", price=1.0)],
-            match=lambda e: ({"slug": "us"}, "Yes"),
+            match=self.ok_match(),
             force=True,
         )
         self.assertEqual(result["closed"], 1)
@@ -200,6 +205,17 @@ class PaperCopyTests(unittest.TestCase):
         self.assertEqual(result["copied"], 0)
         self.assertEqual(self.db.query(PaperOrder).filter_by(status="EXPIRED").count(), 1)
         self.assertEqual(self.db.query(PaperPosition).count(), 0)
+
+    def test_missing_us_quote_waits_instead_of_filling_at_source(self):
+        result = copy_new_paper_trades(
+            self.db,
+            events=[self.event(price=0.54)],
+            match=lambda e: ({"slug": "us"}, "Yes"),
+            force=True,
+        )
+        self.assertEqual(result["copied"], 0)
+        self.assertEqual(self.db.query(PaperPosition).count(), 0)
+        self.assertEqual(self.db.query(PaperOrder).filter_by(status="WAITING_FOR_PRICE").count(), 1)
 
 
 if __name__ == "__main__":

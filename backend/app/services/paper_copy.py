@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.models.paper_trading import PaperAccount, PaperOrder, PaperPosition
 from app.models.settings import StrategySettings
 from app.models.trader import TraderCursor
-from app.services.price_window import price_too_expensive, signal_age_seconds, us_quote_from_market
+from app.services.price_window import buy_quote_from_match, price_too_expensive, signal_age_seconds
 from app.services.wallet_activity import (
     DATA_API,
     is_copyable_sports_trade,
@@ -29,6 +29,22 @@ _TICK_LOCK = threading.Lock()
 _LAST_TICK = 0.0
 _TICK_EVERY = 7.0
 _WORKER = Path(__file__).resolve().parents[3] / "worker"
+_US_GATEWAY = "https://gateway.polymarket.us"
+
+
+def _fetch_us_market(client: httpx.Client, slug: str | None) -> dict | None:
+    cleaned = (slug or "").strip().strip("/")
+    if not cleaned or "/" in cleaned or ".." in cleaned:
+        return None
+    try:
+        response = client.get(f"{_US_GATEWAY}/v1/market/slug/{cleaned}", timeout=10.0)
+    except httpx.HTTPError:
+        return None
+    if response.status_code != 200:
+        return None
+    payload = response.json()
+    market = payload.get("market") if isinstance(payload, dict) else None
+    return market if isinstance(market, dict) else None
 
 
 def _sports_match(event: dict):
@@ -37,14 +53,26 @@ def _sports_match(event: dict):
     from sports import SportsMatcher
 
     slug = event.get("slug") or ""
-    matcher = SportsMatcher(httpx.Client(timeout=10.0, headers={"User-Agent": "CopyTrader/paper"}))
+    client = httpx.Client(timeout=10.0, headers={"User-Agent": "CopyTrader/paper"})
+    matcher = SportsMatcher(client)
     if not matcher.handles(slug):
         return None
-    return matcher.match(
+    found = matcher.match(
         event.get("international_market_id") or "",
         slug,
         event.get("outcome") or "",
     )
+    if found is None:
+        return None
+    listed, outcome = found
+    quoted = _fetch_us_market(client, listed.get("slug") if isinstance(listed, dict) else None)
+    return (quoted or listed), outcome
+
+
+def _should_wait(source_price, us_price, max_cents) -> bool:
+    if us_price is None:
+        return True
+    return price_too_expensive("BUY", source_price, us_price, max_cents)
 
 
 def _paper_cursor_key(wallet: str) -> str:
@@ -265,12 +293,10 @@ def _retry_price_waits(
             continue
         if found is None:
             continue
-        market = found[0] if isinstance(found, tuple) else found
-        us_price = us_quote_from_market(market if isinstance(market, dict) else None)
-        if price_too_expensive("BUY", order.limit_price, us_price, max_cents):
+        us_price = buy_quote_from_match(found)
+        if _should_wait(order.limit_price, us_price, max_cents):
             continue
-        if us_price is not None:
-            event["price"] = us_price
+        event["price"] = us_price
         existing = (
             db.query(PaperPosition).filter_by(status="OPEN", condition_id=cid, outcome=outcome).first()
         )
@@ -365,14 +391,12 @@ def copy_new_paper_trades(
             if found is None:
                 skipped += 1
                 continue
-            market = found[0] if isinstance(found, tuple) else found
-            us_price = us_quote_from_market(market if isinstance(market, dict) else None)
-            if price_too_expensive("BUY", event.get("price"), us_price, max_cents):
+            us_price = buy_quote_from_match(found)
+            if _should_wait(event.get("price"), us_price, max_cents):
                 _park_price_wait(db, event, account, stake)
                 continue
             fill_event = dict(event)
-            if us_price is not None:
-                fill_event["price"] = us_price
+            fill_event["price"] = us_price
             if _open_paper_lot(db, fill_event, account, stake):
                 copied += 1
             else:
