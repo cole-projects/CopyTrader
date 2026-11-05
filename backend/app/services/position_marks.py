@@ -26,6 +26,11 @@ def _amount(value) -> float | None:
             return None
     if isinstance(value, (int, float)):
         return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            return float(value)
+        except ValueError:
+            return None
     return None
 
 
@@ -97,7 +102,7 @@ def load_us_positions(client=None) -> dict[str, dict]:
             return cached
     client = client if client is not None else _us_client()
     if client is None:
-        return {}
+        return None
     rows: dict[str, dict] = {}
     cursor = None
     try:
@@ -111,7 +116,7 @@ def load_us_positions(client=None) -> dict[str, dict]:
                 break
     except Exception:
         logger.warning("US portfolio marks failed", exc_info=True)
-        return {}
+        return None
     with _CACHE_LOCK:
         _PORTFOLIO["at"] = time.monotonic()
         _PORTFOLIO["rows"] = rows
@@ -174,6 +179,8 @@ def portfolio_value(cash: float | None, us_positions: dict[str, dict] | None = N
     if cash is None:
         return None
     rows = us_positions if us_positions is not None else load_us_positions()
+    if rows is None:
+        return None
     marked = 0.0
     for entry in rows.values():
         value = _amount(entry.get("cashValue"))
@@ -189,11 +196,23 @@ def refresh_open_marks(
     client=None,
 ) -> dict[str, dict]:
     """Write live marks onto open positions. Returns id -> title and P&L."""
+    fetched_live = False
+    if us_positions is None:
+        loaded = load_us_positions(client=client)
+        if loaded is None:
+            us_positions = {}
+        else:
+            us_positions = loaded
+            fetched_live = True
+    if fetched_live:
+        from app.services.position_closer import reconcile_settled_live_positions
+
+        reconcile_settled_live_positions(
+            db, us_positions, client=client
+        )
     positions = db.query(Position).filter_by(status="OPEN").all()
     if not positions:
         return {}
-    if us_positions is None:
-        us_positions = load_us_positions(client=client)
     missing = [
         p.us_market_id
         for p in positions

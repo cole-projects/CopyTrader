@@ -66,6 +66,32 @@ class PolymarketUSClient:
             raise PolymarketUSError(detail[:300], response.status_code)
         return response.json()
 
+    def get_activities(
+        self,
+        types: str | None = None,
+        market_slug: str | None = None,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> dict:
+        path = "/v1/portfolio/activities"
+        params = {"limit": limit}
+        if types:
+            params["types"] = types
+        if market_slug:
+            params["marketSlug"] = market_slug
+        if cursor:
+            params["cursor"] = cursor
+        response = httpx.get(
+            f"{API_BASE}{path}",
+            headers=self._headers("GET", path),
+            params=params,
+            timeout=20.0,
+        )
+        if response.status_code != 200:
+            detail = response.text.strip() or "Polymarket US rejected the request"
+            raise PolymarketUSError(detail[:300], response.status_code)
+        return response.json()
+
     def close_position(self, market_slug: str) -> dict:
         """POST /v1/order/close-position. Sells every contract held in that market."""
         path = "/v1/order/close-position"

@@ -163,6 +163,113 @@ def _failed(position: Position, message: str, status: str = "failed") -> dict:
     }
 
 
+def _amount(value) -> float | None:
+    if isinstance(value, dict) and value.get("value") not in (None, ""):
+        try:
+            return float(value["value"])
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _us_qty(entry: dict | None) -> float:
+    if not entry:
+        return 0.0
+    return abs(_amount(entry.get("netPositionDecimal")) or 0)
+
+
+def exit_price_from_resolution(resolution: dict, quantity: float) -> float | None:
+    after = resolution.get("afterPosition") or {}
+    if _us_qty(after) > 1e-6:
+        return None
+    before = resolution.get("beforePosition") or {}
+    qty = _us_qty(before) or abs(quantity or 0)
+    payout = _amount(before.get("cashValue"))
+    if qty <= 0:
+        return 0.0
+    if payout is None:
+        return 0.0
+    price = payout / qty
+    if price >= 0.8:
+        return 1.0
+    if price <= 0.2:
+        return 0.0
+    return round(price, 4)
+
+
+def load_resolutions(client, slugs: list[str]) -> dict[str, dict]:
+    wanted = {slug for slug in slugs if slug}
+    if client is None or not wanted:
+        return {}
+    try:
+        payload = client.get_activities(
+            types="ACTIVITY_TYPE_POSITION_RESOLUTION",
+            limit=50,
+        )
+    except Exception:
+        return {}
+    found: dict[str, dict] = {}
+    for activity in payload.get("activities") or []:
+        if not isinstance(activity, dict):
+            continue
+        resolution = activity.get("positionResolution") or {}
+        slug = resolution.get("marketSlug")
+        if slug in wanted and slug not in found:
+            found[slug] = resolution
+    return found
+
+
+def reconcile_settled_live_positions(
+    db: Session,
+    us_positions: dict[str, dict],
+    client=None,
+) -> list[dict]:
+    """Close live copies that Polymarket US has already settled or dropped."""
+    live = db.query(Position).filter_by(status="OPEN", is_live=True).all()
+    if not live:
+        return []
+    client = client if client is not None else _client()
+    resolutions = load_resolutions(client, [p.us_market_id for p in live])
+    results = []
+    now = datetime.utcnow()
+    for position in live:
+        if _us_qty(us_positions.get(position.us_market_id)) > 1e-6:
+            continue
+        resolution = resolutions.get(position.us_market_id)
+        exit_price = (
+            exit_price_from_resolution(resolution, position.quantity_held or 0)
+            if resolution
+            else None
+        )
+        if exit_price is None:
+            last = position.current_price
+            if last is not None and last >= 0.95:
+                exit_price = 1.0
+            elif last is not None and last <= 0.05:
+                exit_price = 0.0
+            else:
+                exit_price = last if last is not None else 0.0
+        result = _mark_closed(
+            db,
+            position,
+            exit_price,
+            f"settle_{position.us_market_id}",
+            now,
+        )
+        result["status"] = "closed (settled)"
+        results.append(result)
+    if results:
+        db.commit()
+    return results
+
+
 def close_positions(db: Session, positions: list[Position], paper_price: float | None = None, client=None) -> list[dict]:
     results = []
     live_by_market: dict[str, list[Position]] = defaultdict(list)

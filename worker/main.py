@@ -10,7 +10,8 @@ from app.config import read_execution_mode
 from app.models.order import Position
 from app.models.settings import StrategySettings
 from app.models.trader import TrackedTrader
-from app.services.position_closer import close_positions
+from app.services.position_closer import close_positions, reconcile_settled_live_positions
+from app.services.position_marks import load_us_positions
 from monitor import SourceTradeMonitor
 from matcher import MarketMatcher
 from risk import RiskEngine
@@ -87,6 +88,15 @@ def main():
             logger.info(f"Worker heartbeat #{iteration}")
 
             db.expire_all()
+            try:
+                held = load_us_positions()
+                if held is not None:
+                    for result in reconcile_settled_live_positions(db, held):
+                        logger.info(
+                            f"  ✓ US settled {result['market']} P&L ${result['pnl']:.2f}"
+                        )
+            except Exception:
+                logger.warning("Could not reconcile settled US positions", exc_info=True)
             strategy = db.query(StrategySettings).filter_by(id="singleton").first()
             monitoring_paused = True if strategy is None else bool(strategy.automation_paused)
             if monitoring_paused:
