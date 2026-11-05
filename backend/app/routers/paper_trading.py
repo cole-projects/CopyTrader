@@ -396,7 +396,11 @@ async def resume_paper_monitoring(db: Session = Depends(get_db)):
 async def paper_emergency_stop(db: Session = Depends(get_db)):
     strategy = _paper_strategy(db)
     strategy.paper_automation_paused = True
-    pending = db.query(PaperOrder).filter_by(status="PENDING").all()
+    pending = (
+        db.query(PaperOrder)
+        .filter(PaperOrder.status.in_(["PENDING", "WAITING_FOR_PRICE"]))
+        .all()
+    )
     for order in pending:
         order.status = "CANCELLED"
     db.commit()

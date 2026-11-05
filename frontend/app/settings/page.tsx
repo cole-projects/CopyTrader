@@ -321,7 +321,7 @@ export default function SettingsPage() {
                   className={inputClass}
                 />
               </Field>
-              <Field label="Max price difference" hint="Skip if the US price has moved more than this, in cents">
+              <Field label="Max price difference" hint="US ask can be this many cents above his fill. If it is worse, keep watching until max signal age.">
                 <input
                   type="number"
                   step="0.1"
@@ -332,7 +332,7 @@ export default function SettingsPage() {
                   className={inputClass}
                 />
               </Field>
-              <Field label="Max signal age" hint="Ignore a source trade older than this, in seconds">
+              <Field label="Max signal age" hint="Seconds from his buy for the US price to come back within the difference. Then skip.">
                 <input
                   type="number"
                   step="1"
@@ -370,7 +370,7 @@ export default function SettingsPage() {
                 <span>
                   <span className="block text-sm font-medium text-gray-900">Keep watching price</span>
                   <span className="text-sm text-gray-500">
-                    If the first quote is too far away, keep checking until the signal expires.
+                    If the first US quote is more than the price difference above his fill, keep checking until max signal age. Copy when it comes back; skip if it never does.
                   </span>
                 </span>
               </label>
@@ -459,7 +459,7 @@ export default function SettingsPage() {
                   className={inputClass}
                 />
               </Field>
-              <Field label="Max price difference" hint="Skip if the US price has moved more than this, in cents">
+              <Field label="Max price difference" hint="US ask can be this many cents above his fill. If it is worse, keep watching until max signal age.">
                 <input
                   type="number"
                   step="0.1"
@@ -470,7 +470,7 @@ export default function SettingsPage() {
                   className={inputClass}
                 />
               </Field>
-              <Field label="Max signal age" hint="Ignore a source trade older than this, in seconds">
+              <Field label="Max signal age" hint="Seconds from his buy for the US price to come back within the difference. Then skip.">
                 <input
                   type="number"
                   step="1"

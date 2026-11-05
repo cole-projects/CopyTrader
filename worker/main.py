@@ -13,6 +13,7 @@ from app.models.settings import StrategySettings
 from app.models.paper_trading import PaperAccount, PaperPosition
 from app.models.trader import TrackedTrader
 from app.services.paper_copy import copy_new_paper_trades
+from app.services.price_window import signal_age_seconds
 from app.services.wallet_activity import normalize_wallet
 from app.services.position_closer import close_positions, reconcile_settled_live_positions
 from app.services.position_marks import load_us_positions
@@ -28,12 +29,120 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Live buys whose first US quote was too far. Recheck until source_timestamp + max age.
+_PRICE_WAITS: dict[str, dict] = {}
+
+
+def _price_wait_key(wallet: str, market_id: str, outcome: str) -> str:
+    return f"{wallet}|{market_id}|{outcome}"
+
+
+def _drop_price_wait(wallet: str, market_id: str, outcome: str) -> None:
+    _PRICE_WAITS.pop(_price_wait_key(wallet, market_id or "", outcome or ""), None)
+
+
+def _retry_live_price_waits(db, matcher, risk_engine, live_executor, execution_mode) -> None:
+    if not execution_mode.allows_live_orders:
+        return
+    strategy = db.query(StrategySettings).filter_by(id="singleton").first()
+    if strategy is None or not bool(strategy.price_recovery_monitoring_enabled):
+        _PRICE_WAITS.clear()
+        return
+    _, _, _, max_age = strategy.copy_limits(live=True)
+    for key, item in list(_PRICE_WAITS.items()):
+        event = item["event"]
+        source_timestamp = event.get("source_timestamp")
+        age = signal_age_seconds(source_timestamp)
+        if age > max_age:
+            logger.info(
+                "  ✗ BUY %s @ $%s (%s) → PRICE_TIMEOUT after %.0fs",
+                event.get("quantity"),
+                event.get("price"),
+                item.get("outcome"),
+                age,
+            )
+            _PRICE_WAITS.pop(key, None)
+            continue
+        verified = matcher.verify_and_map(
+            event.get("international_market_id"),
+            intl_title=event.get("title") or "",
+            intl_outcome=event.get("outcome"),
+            intl_slug=event.get("slug"),
+        )
+        if not verified:
+            continue
+        outcome = item.get("outcome") or verified.outcome or event.get("outcome")
+        outcome_key = normalize_outcome(outcome)
+        if outcome_key is None:
+            _PRICE_WAITS.pop(key, None)
+            continue
+        quote = executable_outcome_price(
+            outcome_key,
+            "BUY",
+            verified.best_bid,
+            verified.best_ask,
+        )
+        risk_eval = risk_engine.evaluate(
+            source_trader_wallet=item["wallet"],
+            international_market_id=event.get("international_market_id"),
+            outcome=outcome,
+            source_price=event.get("price"),
+            source_timestamp=source_timestamp,
+            us_market_id=verified.us_market_id,
+            current_us_price=quote if quote is not None else event.get("price"),
+            us_market_min_qty=verified.minimum_qty,
+            us_market_price_tick=verified.tick_size,
+            side="BUY",
+            for_live=True,
+        )
+        if not risk_eval.eligible:
+            if risk_eval.reason_code not in {"PRICE_TOLERANCE"}:
+                logger.info(
+                    "  ✗ BUY %s @ $%s (%s) → %s while waiting for price",
+                    event.get("quantity"),
+                    event.get("price"),
+                    outcome,
+                    risk_eval.reason_code,
+                )
+                _PRICE_WAITS.pop(key, None)
+            continue
+        execution = live_executor.execute_signal(
+            source_trader_wallet=item["wallet"],
+            international_market_id=event.get("international_market_id"),
+            outcome=outcome,
+            us_market_id=verified.us_market_id,
+            side="BUY",
+            source_price=event.get("price"),
+            source_timestamp=source_timestamp,
+            detected_at=event.get("detected_at"),
+            transaction_hash=event.get("transaction_hash"),
+            source_event_id=(
+                f"{event.get('transaction_hash')}_{item['wallet']}"
+                if event.get("transaction_hash")
+                else None
+            ),
+            tick_size=verified.tick_size,
+            minimum_qty=verified.minimum_qty,
+        )
+        _PRICE_WAITS.pop(key, None)
+        if execution:
+            logger.info(
+                "  ✓ BUY %s @ $%s (%s) → %s [LIVE] after price recovered",
+                event.get("quantity"),
+                event.get("price"),
+                outcome,
+                verified.us_market_id,
+            )
+        else:
+            logger.warning("  ⚠ BUY recovered quote but live order did not fill")
+
 
 def handle_source_exit(db, event, wallet, us_market_id, execution_mode, outcome=None) -> None:
     """The source sold. Close what we hold from that trader in that market. Never sell what we don't hold."""
     outcome = outcome or event.get("outcome")
     label = f"  ✗ SELL {event['quantity']} @ ${event.get('price')} ({event.get('outcome')})"
     strategy = db.query(StrategySettings).filter_by(id="singleton").first()
+    _drop_price_wait(wallet, event.get("international_market_id") or "", event.get("outcome") or outcome or "")
     if strategy is not None and strategy.copy_source_exits is False:
         logger.info(f"{label} → SOURCE_EXIT_COPY_OFF")
         return
@@ -177,6 +286,7 @@ def main():
             # Live uses live stake/exposure. Paper uses paper stake/exposure.
             wallets = []
             if run_live:
+                _retry_live_price_waits(db, matcher, risk_engine, live_executor, execution_mode)
                 wallets = [
                     trader.wallet_address
                     for trader in db.query(TrackedTrader).filter_by(is_active=True).all()
@@ -281,11 +391,30 @@ def main():
                     )
 
                     if not risk_eval.eligible:
-                        logger.info(
-                            f"  ✗ {event['side']} {event['quantity']} @ "
-                            f"${source_price} ({outcome}) "
-                            f"→ {risk_eval.reason_code}"
+                        wait_on_price = (
+                            execution_mode.allows_live_orders
+                            and (event.get("side") or "").upper() == "BUY"
+                            and risk_eval.reason_code == "PRICE_TOLERANCE"
+                            and strategy is not None
+                            and bool(strategy.price_recovery_monitoring_enabled)
                         )
+                        if wait_on_price:
+                            _PRICE_WAITS[_price_wait_key(test_wallet, intl_market_id or "", outcome or "")] = {
+                                "event": event,
+                                "wallet": test_wallet,
+                                "outcome": outcome,
+                            }
+                            logger.info(
+                                f"  … {event['side']} {event['quantity']} @ "
+                                f"${source_price} ({outcome}) "
+                                f"→ WAITING_FOR_PRICE"
+                            )
+                        else:
+                            logger.info(
+                                f"  ✗ {event['side']} {event['quantity']} @ "
+                                f"${source_price} ({outcome}) "
+                                f"→ {risk_eval.reason_code}"
+                            )
                         continue
 
                     if execution_mode.allows_live_orders:

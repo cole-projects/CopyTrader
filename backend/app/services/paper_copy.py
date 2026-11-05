@@ -13,9 +13,10 @@ from pathlib import Path
 import httpx
 from sqlalchemy.orm import Session
 
-from app.models.paper_trading import PaperAccount, PaperPosition
+from app.models.paper_trading import PaperAccount, PaperOrder, PaperPosition
 from app.models.settings import StrategySettings
 from app.models.trader import TraderCursor
+from app.services.price_window import price_too_expensive, signal_age_seconds, us_quote_from_market
 from app.services.wallet_activity import (
     DATA_API,
     is_copyable_sports_trade,
@@ -163,6 +164,134 @@ def _close_paper_lot(db: Session, event: dict, account: PaperAccount) -> int:
     return closed
 
 
+def _wait_id(cid: str, outcome: str) -> str:
+    return f"wait|{cid}|{outcome}"
+
+
+def _parse_wait_id(order_id: str) -> tuple[str, str] | None:
+    if not order_id.startswith("wait|"):
+        return None
+    parts = order_id.split("|", 2)
+    if len(parts) != 3 or not parts[1] or not parts[2]:
+        return None
+    return parts[1], parts[2]
+
+
+def _cancel_price_wait(db: Session, cid: str, outcome: str) -> None:
+    row = db.query(PaperOrder).filter_by(id=_wait_id(cid, outcome), status="WAITING_FOR_PRICE").first()
+    if row:
+        row.status = "CANCELLED"
+        db.commit()
+
+
+def _park_price_wait(db: Session, event: dict, account: PaperAccount, stake: float) -> None:
+    cid = (event.get("international_market_id") or "").strip()
+    outcome = (event.get("outcome") or "").strip()
+    if not cid or not outcome:
+        return
+    wait_id = _wait_id(cid, outcome)
+    existing = db.query(PaperOrder).filter_by(id=wait_id).first()
+    if existing:
+        if existing.status == "WAITING_FOR_PRICE":
+            return
+        existing.status = "WAITING_FOR_PRICE"
+        existing.limit_price = float(event.get("price") or 0)
+        existing.budget_usd = stake
+        existing.submitted_at = event.get("source_timestamp")
+        existing.market = event.get("slug") or event.get("title") or existing.market
+        db.commit()
+        return
+    db.add(
+        PaperOrder(
+            id=wait_id,
+            test_wallet=event.get("source_trader_wallet") or account.test_wallet,
+            market=event.get("slug") or event.get("title") or cid,
+            outcome=outcome,
+            side="BUY",
+            quantity=0,
+            limit_price=float(event.get("price") or 0),
+            budget_usd=stake,
+            status="WAITING_FOR_PRICE",
+            submitted_at=event.get("source_timestamp") or datetime.utcnow(),
+        )
+    )
+    db.commit()
+    logger.info(
+        "Paper waiting for US price to return to $%.2f within the age window (%s)",
+        float(event.get("price") or 0),
+        event.get("title") or cid,
+    )
+
+
+def _retry_price_waits(
+    db: Session,
+    account: PaperAccount,
+    stake: float,
+    max_exposure: float,
+    max_age: int,
+    max_cents: float,
+    match_fn,
+) -> tuple[int, int]:
+    copied = 0
+    skipped = 0
+    waiting = db.query(PaperOrder).filter_by(status="WAITING_FOR_PRICE").all()
+    for order in waiting:
+        parsed = _parse_wait_id(order.id)
+        if parsed is None:
+            order.status = "CANCELLED"
+            skipped += 1
+            continue
+        cid, outcome = parsed
+        age = signal_age_seconds(order.submitted_at)
+        if age > max_age:
+            order.status = "EXPIRED"
+            skipped += 1
+            logger.info("Paper PRICE_TIMEOUT after %.0fs for %s", age, order.market)
+            continue
+        event = {
+            "source_trader_wallet": order.test_wallet,
+            "international_market_id": cid,
+            "outcome": outcome,
+            "side": "BUY",
+            "price": order.limit_price,
+            "source_timestamp": order.submitted_at,
+            "slug": order.market,
+            "title": order.market,
+        }
+        try:
+            found = match_fn(event)
+        except Exception:
+            logger.warning("Paper price-wait match failed", exc_info=True)
+            continue
+        if found is None:
+            continue
+        market = found[0] if isinstance(found, tuple) else found
+        us_price = us_quote_from_market(market if isinstance(market, dict) else None)
+        if price_too_expensive("BUY", order.limit_price, us_price, max_cents):
+            continue
+        if us_price is not None:
+            event["price"] = us_price
+        existing = (
+            db.query(PaperPosition).filter_by(status="OPEN", condition_id=cid, outcome=outcome).first()
+        )
+        if existing:
+            order.status = "CANCELLED"
+            skipped += 1
+            continue
+        open_cost = sum(pos.entry_cost or 0 for pos in db.query(PaperPosition).filter_by(status="OPEN").all())
+        if open_cost + stake > max_exposure + 1e-9:
+            continue
+        if _open_paper_lot(db, event, account, stake):
+            order.status = "FILLED"
+            order.filled_at = datetime.utcnow()
+            copied += 1
+        else:
+            skipped += 1
+    if waiting:
+        db.commit()
+    return copied, skipped
+
+
 def copy_new_paper_trades(
     db: Session,
     events: list[dict] | None = None,
@@ -184,7 +313,7 @@ def copy_new_paper_trades(
         wallet = normalize_wallet(account.test_wallet if account else None)
         if not account or not wallet:
             return {"copied": 0, "closed": 0, "skipped": 0, "reason": "no_wallet"}
-        stake, max_exposure, _, _ = strategy.copy_limits(live=False)
+        stake, max_exposure, max_cents, max_age = strategy.copy_limits(live=False)
         try:
             incoming = events if events is not None else poll_new_source_trades(db, wallet)
         except httpx.HTTPError as exc:
@@ -194,10 +323,16 @@ def copy_new_paper_trades(
         closed = 0
         skipped = 0
         match_fn = match or _sports_match
+        waited, wait_skipped = _retry_price_waits(
+            db, account, stake, max_exposure, max_age, max_cents, match_fn
+        )
+        copied += waited
+        skipped += wait_skipped
         for event in incoming:
             cid = (event.get("international_market_id") or "").strip()
             outcome = (event.get("outcome") or "").strip()
             if event.get("side") == "SELL":
+                _cancel_price_wait(db, cid, outcome)
                 closed += _close_paper_lot(db, event, account)
                 continue
             if not is_copyable_sports_trade(event):
@@ -218,6 +353,9 @@ def copy_new_paper_trades(
             if open_cost + stake > max_exposure + 1e-9:
                 skipped += 1
                 continue
+            if signal_age_seconds(event.get("source_timestamp")) > max_age:
+                skipped += 1
+                continue
             try:
                 found = match_fn(event)
             except Exception:
@@ -227,7 +365,15 @@ def copy_new_paper_trades(
             if found is None:
                 skipped += 1
                 continue
-            if _open_paper_lot(db, event, account, stake):
+            market = found[0] if isinstance(found, tuple) else found
+            us_price = us_quote_from_market(market if isinstance(market, dict) else None)
+            if price_too_expensive("BUY", event.get("price"), us_price, max_cents):
+                _park_price_wait(db, event, account, stake)
+                continue
+            fill_event = dict(event)
+            if us_price is not None:
+                fill_event["price"] = us_price
+            if _open_paper_lot(db, fill_event, account, stake):
                 copied += 1
             else:
                 skipped += 1

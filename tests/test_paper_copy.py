@@ -9,7 +9,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
-from app.models.paper_trading import PaperAccount, PaperPosition
+from app.models.paper_trading import PaperAccount, PaperOrder, PaperPosition
 from app.models.settings import StrategySettings
 from app.services.paper_copy import copy_new_paper_trades
 
@@ -49,7 +49,7 @@ class PaperCopyTests(unittest.TestCase):
             "side": side,
             "quantity": 10,
             "price": price,
-            "source_timestamp": datetime(2026, 11, 4, 23, 41, 0),
+            "source_timestamp": datetime.utcnow(),
             "transaction_hash": f"{cid}-{side}",
             "slug": slug,
             "title": title,
@@ -148,6 +148,58 @@ class PaperCopyTests(unittest.TestCase):
         self.assertEqual(pos.status, "CLOSED")
         account = self.db.query(PaperAccount).one()
         self.assertGreater(account.realized_pnl, 0)
+
+    def test_waits_for_us_price_to_return_within_tolerance(self):
+        settings = self.db.query(StrategySettings).one()
+        settings.paper_max_price_difference_cents = 5.0
+        settings.paper_max_signal_age_seconds = 120
+        self.db.commit()
+        quotes = {"us_price": 0.70}
+        first = copy_new_paper_trades(
+            self.db,
+            events=[self.event(price=0.54)],
+            match=lambda e: (quotes, "Yes"),
+            force=True,
+        )
+        self.assertEqual(first["copied"], 0)
+        self.assertEqual(self.db.query(PaperPosition).count(), 0)
+        waiting = self.db.query(PaperOrder).filter_by(status="WAITING_FOR_PRICE").one()
+        self.assertAlmostEqual(waiting.limit_price, 0.54)
+
+        quotes["us_price"] = 0.56
+        second = copy_new_paper_trades(self.db, events=[], match=lambda e: (quotes, "Yes"), force=True)
+        self.assertEqual(second["copied"], 1)
+        pos = self.db.query(PaperPosition).one()
+        self.assertAlmostEqual(pos.entry_price, 0.56)
+        self.assertEqual(
+            self.db.query(PaperOrder).filter_by(status="WAITING_FOR_PRICE").count(), 0
+        )
+
+    def test_price_wait_expires_after_max_age(self):
+        settings = self.db.query(StrategySettings).one()
+        settings.paper_max_price_difference_cents = 5.0
+        settings.paper_max_signal_age_seconds = 120
+        self.db.commit()
+        event = self.event(price=0.54)
+        event["source_timestamp"] = datetime.utcnow()
+        copy_new_paper_trades(
+            self.db,
+            events=[event],
+            match=lambda e: ({"us_price": 0.80}, "Yes"),
+            force=True,
+        )
+        waiting = self.db.query(PaperOrder).filter_by(status="WAITING_FOR_PRICE").one()
+        waiting.submitted_at = datetime.utcnow().replace(year=2020)
+        self.db.commit()
+        result = copy_new_paper_trades(
+            self.db,
+            events=[],
+            match=lambda e: ({"us_price": 0.54}, "Yes"),
+            force=True,
+        )
+        self.assertEqual(result["copied"], 0)
+        self.assertEqual(self.db.query(PaperOrder).filter_by(status="EXPIRED").count(), 1)
+        self.assertEqual(self.db.query(PaperPosition).count(), 0)
 
 
 if __name__ == "__main__":
