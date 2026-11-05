@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from app.models.signal import CopyOpportunity
 from app.models.settings import StrategySettings
 from app.models.order import Position
+from app.models.paper_trading import PaperOrder, PaperPosition
 from app.config import read_execution_mode, settings
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ class RiskEngine:
         us_market_min_qty: float | None = None,
         us_market_price_tick: float | None = None,
         side: str | None = None,
+        for_live: bool | None = None,
     ) -> RiskEvaluation:
         """
         Evaluate if a signal is eligible to copy.
@@ -68,7 +70,7 @@ class RiskEngine:
         now = datetime.utcnow()
         self.strategy = self._load_strategy()
         order_side = (side or "BUY").upper()
-        live = read_execution_mode().allows_live_orders
+        live = read_execution_mode().allows_live_orders if for_live is None else bool(for_live)
         fixed_stake, max_exposure, max_price_diff_cents, max_age = self.strategy.copy_limits(live)
 
         # 1. Check signal age (spec: default 120 seconds)
@@ -123,7 +125,7 @@ class RiskEngine:
                 )
 
         # 4. Check global exposure cap
-        current_exposure = self._calculate_current_exposure(source_trader_wallet)
+        current_exposure = self._calculate_current_exposure(source_trader_wallet, for_live=live)
 
         remaining_capacity = max_exposure - current_exposure
         if remaining_capacity < fixed_stake:
@@ -140,21 +142,35 @@ class RiskEngine:
             )
 
         # 5. Check if already have open position for this market/outcome
-        existing_position = self.db.query(Position).filter_by(
-            source_trader_wallet=source_trader_wallet,
-            us_market_id=us_market_id,
-            outcome=outcome,
-            status="OPEN",
-        ).first()
+        if live:
+            existing_position = self.db.query(Position).filter_by(
+                source_trader_wallet=source_trader_wallet,
+                us_market_id=us_market_id,
+                outcome=outcome,
+                status="OPEN",
+            ).first()
+            existing_id = existing_position.id if existing_position else None
+            existing_qty = existing_position.quantity_held if existing_position else None
+            existing_px = existing_position.entry_price if existing_position else None
+        else:
+            existing_position = self.db.query(PaperPosition).filter_by(
+                test_wallet=source_trader_wallet,
+                market=us_market_id,
+                outcome=outcome,
+                status="OPEN",
+            ).first()
+            existing_id = existing_position.id if existing_position else None
+            existing_qty = existing_position.quantity if existing_position else None
+            existing_px = existing_position.entry_price if existing_position else None
 
         if existing_position:
             return RiskEvaluation(
                 eligible=False,
                 reason_code="POSITION_ALREADY_OPEN",
                 details={
-                    "position_id": existing_position.id,
-                    "quantity_held": existing_position.quantity_held,
-                    "entry_price": existing_position.entry_price,
+                    "position_id": existing_id,
+                    "quantity_held": existing_qty,
+                    "entry_price": existing_px,
                     "message": "Already have an open position on this market/outcome",
                 },
             )
@@ -175,30 +191,35 @@ class RiskEngine:
             },
         )
 
-    def _calculate_current_exposure(self, source_trader_wallet: str) -> float:
+    def _calculate_current_exposure(self, source_trader_wallet: str, for_live: bool | None = None) -> float:
         """
         Calculate current open exposure for this trader.
         Includes:
         - Filled position values
         - Outstanding order reservations
         """
-        # Open positions
+        live = read_execution_mode().allows_live_orders if for_live is None else bool(for_live)
+        if not live:
+            open_paper = self.db.query(PaperPosition).filter_by(status="OPEN").all()
+            pending_paper = self.db.query(PaperOrder).filter(
+                PaperOrder.status.in_(["PENDING", "UNCERTAIN"])
+            ).all()
+            return sum(p.entry_cost or 0 for p in open_paper) + sum(
+                o.budget_usd or 0 for o in pending_paper
+            )
+
         open_positions = self.db.query(Position).filter_by(
             source_trader_wallet=source_trader_wallet,
             status="OPEN",
+            is_live=True,
         ).all()
-
         position_value = sum(p.entry_cost_usd or 0 for p in open_positions)
-
-        # Outstanding orders (pending fills)
         from app.models.order import OrderRequest
 
         pending_orders = self.db.query(OrderRequest).filter(
             OrderRequest.status.in_(["PENDING", "UNCERTAIN"])
         ).all()
-
         reserved_value = sum(o.budget_usd or 0 for o in pending_orders)
-
         return position_value + reserved_value
 
     def record_decision(

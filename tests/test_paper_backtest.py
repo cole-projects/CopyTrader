@@ -1,0 +1,394 @@
+import sys
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "backend"))
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.database import Base
+from app.models.paper_trading import PaperAccount
+from app.models.settings import StrategySettings
+from app.services.paper_backtest import clear_paper_source, run_paper_backtest, set_paper_source
+from app.services.wallet_activity import (
+    is_copyable_sports_trade,
+    is_sports_trade,
+    normalize_wallet,
+    parse_trade_activity,
+    select_closed_unique_events,
+    settle_resolved_opens,
+)
+
+
+class WalletParseTests(unittest.TestCase):
+    def test_normalize_wallet(self):
+        self.assertEqual(
+            normalize_wallet(" 0x1234567890abcdef1234567890abcdef12345678 "),
+            "0x1234567890abcdef1234567890abcdef12345678",
+        )
+        self.assertIsNone(normalize_wallet("test-trader-001"))
+
+    def test_parse_trade_activity(self):
+        parsed = parse_trade_activity(
+            {
+                "type": "TRADE",
+                "side": "BUY",
+                "size": 10,
+                "price": 0.4,
+                "timestamp": 1762320000,
+                "title": "Hawks vs Wizards",
+                "outcome": "Yes",
+                "conditionId": "0xabc",
+                "transactionHash": "0xtx",
+            },
+            "0x1234567890abcdef1234567890abcdef12345678",
+        )
+        self.assertEqual(parsed["title"], "Hawks vs Wizards")
+        self.assertEqual(parsed["side"], "BUY")
+        self.assertEqual(parsed["price"], 0.4)
+
+    def test_sports_filter_matches_live_nba_nfl(self):
+        self.assertTrue(is_sports_trade({"slug": "nba-nop-mem-2026-11-02", "event_slug": ""}))
+        self.assertTrue(is_sports_trade({"slug": "aec-nba-atl-was-2026-11-04", "event_slug": ""}))
+        self.assertTrue(is_sports_trade({"slug": "spread", "event_slug": "nfl-kc-buf-2026-11-02"}))
+        self.assertFalse(is_sports_trade({"slug": "2026-balance-of-power-r-senate-d-house-444", "event_slug": ""}))
+        self.assertFalse(is_sports_trade({"slug": "will-the-fed-increase-interest-rates", "event_slug": ""}))
+
+    def test_copyable_sports_is_nba_nfl_moneyline_or_spread(self):
+        self.assertTrue(is_copyable_sports_trade({"slug": "nba-nop-mem-2026-11-02"}))
+        self.assertTrue(is_copyable_sports_trade({"slug": "nba-mil-bos-2026-11-04-spread-home-11pt5"}))
+        self.assertTrue(is_copyable_sports_trade({"slug": "nfl-chi-sea-2026-11-03"}))
+        self.assertFalse(is_copyable_sports_trade({"slug": "nba-mia-lal-2026-11-02-total-237pt5"}))
+        self.assertFalse(is_copyable_sports_trade({"slug": "will-san-antonio-spurs-win-the-2027-nba-finals"}))
+        self.assertFalse(is_copyable_sports_trade({"slug": "will-the-fed-increase-interest-rates"}))
+
+    def test_parse_redeem_is_a_sell(self):
+        parsed = parse_trade_activity(
+            {
+                "type": "REDEEM",
+                "size": 100,
+                "usdc_size": 0,
+                "timestamp": 1762320000,
+                "title": "2026 Balance of Power: R Senate, D House",
+                "outcome": "Yes",
+                "condition_id": "0xabc",
+            },
+            "0x1234567890abcdef1234567890abcdef12345678",
+        )
+        self.assertEqual(parsed["side"], "SELL")
+        self.assertEqual(parsed["price"], 0.0)
+        winner = parse_trade_activity(
+            {
+                "type": "REDEEM",
+                "size": 50,
+                "usdc_size": 50,
+                "timestamp": 1762320000,
+                "title": "House",
+                "outcome": "Yes",
+                "condition_id": "0xdef",
+            },
+            "0x1234567890abcdef1234567890abcdef12345678",
+        )
+        self.assertAlmostEqual(winner["price"], 1.0)
+
+    def test_select_closed_skips_live_and_sell_only(self):
+        wallet = "0x1234567890abcdef1234567890abcdef12345678"
+
+        def event(title, cid, side, hour, qty=10, price=0.4, outcome="Yes"):
+            return {
+                "source_trader_wallet": wallet,
+                "international_market_id": cid,
+                "outcome": outcome,
+                "side": side,
+                "quantity": qty,
+                "price": price,
+                "source_timestamp": datetime(2026, 11, 4, hour, 0, 0),
+                "transaction_hash": f"{cid}-{side}-{hour}",
+                "slug": cid,
+                "title": title,
+            }
+
+        events = [
+            event("Old", "0xold", "BUY", 1),
+            event("Senate", "0xsen", "BUY", 2, qty=20),
+            event("Senate", "0xsen", "BUY", 3, qty=30),
+            event("Senate", "0xsen", "SELL", 4, qty=50),
+            event("Fed", "0xfed", "BUY", 5),
+            event("SpaceX", "0xspx", "SELL", 6),
+            event("Hawks", "0xhwk", "BUY", 7),
+            event("Hawks", "0xhwk", "SELL", 8),
+        ]
+        selected = select_closed_unique_events(events, limit=50)
+        titles = [(row["title"], row["side"]) for row in selected]
+        self.assertEqual(
+            titles,
+            [
+                ("Senate", "BUY"),
+                ("Senate", "SELL"),
+                ("Hawks", "BUY"),
+                ("Hawks", "SELL"),
+            ],
+        )
+
+    def test_resolved_hold_is_treated_as_closed(self):
+        wallet = "0x1234567890abcdef1234567890abcdef12345678"
+        buy = {
+            "source_trader_wallet": wallet,
+            "international_market_id": "0xgame",
+            "outcome": "Hawks",
+            "side": "BUY",
+            "quantity": 10,
+            "price": 0.54,
+            "source_timestamp": datetime(2026, 11, 4, 23, 0, 0),
+            "transaction_hash": "buy",
+            "slug": "nba-atl-was-2026-11-04",
+            "title": "Hawks vs. Wizards",
+        }
+        quotes = {"0xgame": {"hawks": {"price": 1.0, "closed": True, "outcome": "Hawks"}}}
+        with patch("app.services.paper_marks.fetch_quotes", return_value=quotes):
+            settled = settle_resolved_opens([buy])
+        selected = select_closed_unique_events(settled, limit=50)
+        self.assertEqual(len(selected), 2)
+        self.assertEqual(selected[0]["side"], "BUY")
+        self.assertEqual(selected[1]["side"], "SELL")
+        self.assertAlmostEqual(selected[1]["price"], 1.0)
+
+    def test_unresolved_hold_is_not_closed(self):
+        buy = {
+            "source_trader_wallet": "0x1234567890abcdef1234567890abcdef12345678",
+            "international_market_id": "0xlive",
+            "outcome": "Jazz",
+            "side": "BUY",
+            "quantity": 10,
+            "price": 0.36,
+            "source_timestamp": datetime(2026, 11, 5, 0, 32, 0),
+            "transaction_hash": "buy",
+            "slug": "nba-uta-nop-2026-11-04",
+            "title": "Jazz vs. Pelicans",
+        }
+        quotes = {"0xlive": {"jazz": {"price": 0.41, "closed": False, "outcome": "Jazz"}}}
+        with patch("app.services.paper_marks.fetch_quotes", return_value=quotes):
+            settled = settle_resolved_opens([buy])
+        self.assertEqual(len(select_closed_unique_events(settled, limit=50)), 0)
+
+
+class PaperBacktestTests(unittest.TestCase):
+    def setUp(self):
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        self.db = sessionmaker(bind=engine)()
+        self.db.add(StrategySettings(id="singleton", paper_fixed_stake_usd=5.0, paper_max_open_exposure_usd=50.0))
+        self.db.add(PaperAccount(id="singleton", initial_balance=10000, current_balance=10000))
+        self.db.commit()
+        self.wallet = "0x1234567890abcdef1234567890abcdef12345678"
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_clear_paper_source_removes_wallet(self):
+        set_paper_source(self.db, self.wallet)
+        account = clear_paper_source(self.db)
+        self.assertIsNone(account.test_wallet)
+
+    def test_rejects_bad_wallet(self):
+        with self.assertRaises(ValueError):
+            run_paper_backtest(self.db, "not-a-wallet")
+
+    def test_backtest_does_not_change_monitored_wallet(self):
+        self.db.query(PaperAccount).filter_by(id="singleton").one().test_wallet = (
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        )
+        self.db.commit()
+        trades = [
+            {
+                "source_trader_wallet": self.wallet,
+                "international_market_id": "0xabc",
+                "outcome": "Yes",
+                "side": "BUY",
+                "quantity": 20,
+                "price": 0.5,
+                "source_timestamp": datetime(2026, 11, 4, 20, 0, 0),
+                "transaction_hash": "1",
+                "slug": "aec-nba-atl-was-2026-11-04",
+                "title": "Hawks vs Wizards",
+            },
+            {
+                "source_trader_wallet": self.wallet,
+                "international_market_id": "0xabc",
+                "outcome": "Yes",
+                "side": "SELL",
+                "quantity": 20,
+                "price": 1.0,
+                "source_timestamp": datetime(2026, 11, 5, 1, 0, 0),
+                "transaction_hash": "2",
+                "slug": "aec-nba-atl-was-2026-11-04",
+                "title": "Hawks vs Wizards",
+            },
+        ]
+        with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
+            run_paper_backtest(self.db, self.wallet)
+        account = self.db.query(PaperAccount).filter_by(id="singleton").one()
+        self.assertEqual(account.test_wallet, "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        self.assertEqual(account.total_trades, 0)
+
+    def test_buy_then_sell_records_spent_and_pnl(self):
+        trades = [
+            {
+                "source_trader_wallet": self.wallet,
+                "international_market_id": "0xabc",
+                "outcome": "Yes",
+                "side": "BUY",
+                "quantity": 20,
+                "price": 0.5,
+                "source_timestamp": datetime(2026, 11, 4, 20, 0, 0),
+                "transaction_hash": "1",
+                "slug": "aec-nba-atl-was-2026-11-04",
+                "title": "Hawks vs Wizards",
+            },
+            {
+                "source_trader_wallet": self.wallet,
+                "international_market_id": "0xabc",
+                "outcome": "Yes",
+                "side": "SELL",
+                "quantity": 20,
+                "price": 1.0,
+                "source_timestamp": datetime(2026, 11, 5, 1, 0, 0),
+                "transaction_hash": "2",
+                "slug": "aec-nba-atl-was-2026-11-04",
+                "title": "Hawks vs Wizards",
+            },
+        ]
+        with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
+            result = run_paper_backtest(self.db, self.wallet)
+
+        self.assertEqual(result["copied"], 1)
+        self.assertEqual(result["closed"], 1)
+        self.assertEqual(result["unique_trades"], 1)
+        self.assertEqual(result["open_positions"], 0)
+        self.assertTrue(result["sports_only"])
+        self.assertEqual(result["stake_usd"], 5.0)
+        self.assertEqual(result["max_exposure_usd"], 50.0)
+        self.assertAlmostEqual(result["trade_log"][0]["spent"], 5.0)
+        row = result["trade_log"][0]
+        self.assertEqual(row["status"], "closed")
+        self.assertAlmostEqual(row["pnl"], 5.0)
+        self.assertEqual(row["title"], "Hawks vs Wizards")
+
+    def test_scale_ins_count_as_one_unique_trade(self):
+        trades = [
+            {
+                "source_trader_wallet": self.wallet,
+                "international_market_id": "0xabc",
+                "outcome": "Yes",
+                "side": "BUY",
+                "quantity": 20,
+                "price": 0.10,
+                "source_timestamp": datetime(2026, 11, 4, 20, 0, 0),
+                "transaction_hash": "1",
+                "slug": "senate",
+                "title": "2026 Balance of Power: R Senate, D House",
+            },
+            {
+                "source_trader_wallet": self.wallet,
+                "international_market_id": "0xabc",
+                "outcome": "Yes",
+                "side": "BUY",
+                "quantity": 30,
+                "price": 0.20,
+                "source_timestamp": datetime(2026, 11, 4, 21, 0, 0),
+                "transaction_hash": "2",
+                "slug": "senate",
+                "title": "2026 Balance of Power: R Senate, D House",
+            },
+            {
+                "source_trader_wallet": self.wallet,
+                "international_market_id": "0xabc",
+                "outcome": "Yes",
+                "side": "SELL",
+                "quantity": 20,
+                "price": 0.40,
+                "source_timestamp": datetime(2026, 11, 4, 22, 0, 0),
+                "transaction_hash": "3",
+                "slug": "senate",
+                "title": "2026 Balance of Power: R Senate, D House",
+            },
+        ]
+        with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
+            result = run_paper_backtest(self.db, self.wallet)
+
+        self.assertEqual(result["copied"], 1)
+        self.assertEqual(result["closed"], 1)
+        self.assertEqual(result["unique_trades"], 1)
+        self.assertEqual(result["skip_reasons"].get("already_open"), 1)
+        # $5 @ 0.10 sold at 0.40 → qty 50, pnl +15
+        self.assertAlmostEqual(result["realized_pnl"], 15.0)
+        self.assertEqual(len(result["trade_log"]), 1)
+        self.assertAlmostEqual(result["trade_log"][0]["pnl"], 15.0)
+
+    def test_open_positions_are_left_out_of_backtest(self):
+        trades = [
+            {
+                "source_trader_wallet": self.wallet,
+                "international_market_id": "0xabc",
+                "outcome": "Yes",
+                "side": "BUY",
+                "quantity": 20,
+                "price": 0.10,
+                "source_timestamp": datetime(2026, 11, 4, 20, 0, 0),
+                "transaction_hash": "1",
+                "slug": "senate",
+                "title": "2026 Balance of Power: R Senate, D House",
+            },
+        ]
+        with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
+            result = run_paper_backtest(self.db, self.wallet)
+
+        self.assertEqual(result["unique_trades"], 0)
+        self.assertEqual(result["closed"], 0)
+        self.assertEqual(result["open_positions"], 0)
+        self.assertEqual(result["skip_reasons"].get("still_open"), 1)
+        self.assertEqual(result["empty_reason"], "no_closed_sports")
+
+    def test_redeem_close_is_included(self):
+        trades = [
+            {
+                "source_trader_wallet": self.wallet,
+                "international_market_id": "0xabc",
+                "outcome": "Yes",
+                "side": "BUY",
+                "quantity": 20,
+                "price": 0.10,
+                "source_timestamp": datetime(2026, 11, 4, 20, 0, 0),
+                "transaction_hash": "1",
+                "slug": "senate",
+                "title": "2026 Balance of Power: R Senate, D House",
+            },
+            {
+                "source_trader_wallet": self.wallet,
+                "international_market_id": "0xabc",
+                "outcome": "Yes",
+                "side": "SELL",
+                "quantity": 20,
+                "price": 0.0,
+                "source_timestamp": datetime(2026, 11, 5, 1, 0, 0),
+                "transaction_hash": "2",
+                "slug": "senate",
+                "title": "2026 Balance of Power: R Senate, D House",
+            },
+        ]
+        with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
+            result = run_paper_backtest(self.db, self.wallet)
+
+        self.assertEqual(result["closed"], 1)
+        self.assertEqual(result["open_positions"], 0)
+        self.assertAlmostEqual(result["realized_pnl"], -5.0)
+        self.assertAlmostEqual(result["trade_log"][0]["pnl"], -5.0)
+        self.assertAlmostEqual(result["trade_log"][0]["exit_price"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

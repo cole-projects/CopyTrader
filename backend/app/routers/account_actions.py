@@ -4,6 +4,7 @@ from datetime import datetime
 from app.database import get_db
 from app.models.order import Position
 from app.models.settings import StrategySettings
+from app.timefmt import iso_utc
 
 router = APIRouter(prefix="/api/account", tags=["account"])
 
@@ -184,7 +185,7 @@ async def get_pending_orders(db: Session = Depends(get_db)):
                 "side": o.side,
                 "quantity": o.quantity,
                 "limit_price": o.limit_price,
-                "submitted_at": o.submitted_at.isoformat() if o.submitted_at else None,
+                "submitted_at": iso_utc(o.submitted_at),
             }
             for o in pending
         ],

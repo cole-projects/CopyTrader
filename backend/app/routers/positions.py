@@ -2,7 +2,9 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.order import Position, Fill
+from app.services.market_labels import labels_for_slugs
 from app.services.position_marks import refresh_open_marks
+from app.timefmt import iso_utc
 
 router = APIRouter(prefix="/api/positions", tags=["positions"])
 
@@ -16,10 +18,11 @@ def _unrealized(position: Position) -> float:
 def _open_positions_payload(db: Session) -> dict:
     marks = refresh_open_marks(db)
     positions = db.query(Position).filter_by(status="OPEN").all()
+    titles = labels_for_slugs(db, [p.us_market_id for p in positions])
     rows = []
     for p in positions:
         mark = marks.get(p.id) or {}
-        title = mark.get("title")
+        title = mark.get("title") or titles.get(p.us_market_id)
         pnl = mark.get("pnl")
         if pnl is None:
             pnl = _unrealized(p)
@@ -29,6 +32,7 @@ def _open_positions_payload(db: Session) -> dict:
                 "trader_wallet": p.source_trader_wallet,
                 "market": title or p.us_market_id,
                 "title": title,
+                "slug": p.us_market_id,
                 "outcome": p.outcome,
                 "side": p.side,
                 "quantity": p.quantity_held,
@@ -37,7 +41,7 @@ def _open_positions_payload(db: Session) -> dict:
                 "current_price": p.current_price,
                 "current_value": p.current_value_usd,
                 "unrealized_pnl": pnl,
-                "opened_at": p.opened_at.isoformat() if p.opened_at else None,
+                "opened_at": iso_utc(p.opened_at),
             }
         )
     return {"count": len(rows), "positions": rows}
@@ -64,13 +68,16 @@ async def position_history(db: Session = Depends(get_db)):
         .order_by(Position.closed_at.desc(), Position.opened_at.desc())
         .all()
     )
+    titles = labels_for_slugs(db, [p.us_market_id for p in closed])
 
     return {
         "count": len(closed),
         "closed_positions": [
             {
                 "id": p.id,
-                "market": p.us_market_id,
+                "market": titles.get(p.us_market_id) or p.us_market_id,
+                "title": titles.get(p.us_market_id),
+                "slug": p.us_market_id,
                 "outcome": p.outcome,
                 "side": p.side,
                 "quantity": p.quantity_held,
@@ -83,8 +90,8 @@ async def position_history(db: Session = Depends(get_db)):
                 if p.entry_cost_usd and p.entry_cost_usd > 0
                 else 0,
                 "is_live": bool(p.is_live),
-                "opened_at": p.opened_at.isoformat() if p.opened_at else None,
-                "closed_at": p.closed_at.isoformat() if p.closed_at else None,
+                "opened_at": iso_utc(p.opened_at),
+                "closed_at": iso_utc(p.closed_at),
             }
             for p in closed
         ],
@@ -118,8 +125,8 @@ async def get_position(position_id: str, db: Session = Depends(get_db)):
             "current_value": position.current_value_usd,
             "pnl": position.pnl_usd,
             "status": position.status,
-            "opened_at": position.opened_at.isoformat() if position.opened_at else None,
-            "closed_at": position.closed_at.isoformat() if position.closed_at else None,
+            "opened_at": iso_utc(position.opened_at),
+            "closed_at": iso_utc(position.closed_at),
         },
         "fills": [
             {
@@ -127,7 +134,7 @@ async def get_position(position_id: str, db: Session = Depends(get_db)):
                 "quantity": f.quantity,
                 "price": f.fill_price,
                 "amount": f.fill_amount_usd,
-                "timestamp": f.filled_at.isoformat() if f.filled_at else None,
+                "timestamp": iso_utc(f.filled_at),
             }
             for f in fills
         ],

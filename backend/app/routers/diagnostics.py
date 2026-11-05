@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.database import get_db
+from app.timefmt import iso_utc
 from app.models.signal import CopyOpportunity
 from app.models.settings import StrategySettings
 from app.services.trade_processor import TradeProcessor
@@ -30,7 +31,7 @@ async def list_risk_decisions(db: Session = Depends(get_db)):
                 "outcome": o.outcome,
                 "source_price": o.source_price,
                 "max_executable_price": o.max_executable_price,
-                "checked_at": o.eligibility_checked_at.isoformat() if o.eligibility_checked_at else None,
+                "checked_at": iso_utc(o.eligibility_checked_at),
                 "diagnostic_log": o.diagnostic_log,
             }
             for o in opportunities
@@ -80,7 +81,7 @@ async def list_by_reason(reason: str, db: Session = Depends(get_db)):
                 "id": o.id,
                 "outcome": o.outcome,
                 "source_price": o.source_price,
-                "created_at": o.created_at.isoformat() if o.created_at else None,
+                "created_at": iso_utc(o.created_at),
                 "details": o.diagnostic_log,
             }
             for o in signals
@@ -110,6 +111,7 @@ async def get_current_settings(db: Session = Depends(get_db)):
             "paper_mode": strategy.paper_mode,
             "live_trading_enabled": strategy.live_trading_enabled,
             "automation_paused": strategy.automation_paused,
+            "paper_automation_paused": bool(strategy.paper_automation_paused),
             "price_recovery_monitoring_enabled": strategy.price_recovery_monitoring_enabled,
             "copy_source_exits": strategy.copy_source_exits,
         },

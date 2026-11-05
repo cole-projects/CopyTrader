@@ -6,6 +6,7 @@ export interface Position {
   id: string;
   market: string;
   title?: string | null;
+  slug?: string | null;
   outcome: string;
   side: string;
   quantity: number;
@@ -20,6 +21,8 @@ export interface Position {
 export interface ClosedPosition {
   id: string;
   market: string;
+  title?: string | null;
+  slug?: string | null;
   outcome: string;
   side: string;
   quantity: number;
@@ -39,11 +42,14 @@ export interface PortfolioSummary {
   closed_positions: number;
   total_trades_executed: number;
   total_cost_open: number;
-  total_value_open: number;
+  total_value_open?: number;
   unrealized_pnl: number;
-  unrealized_pnl_percent: number;
+  unrealized_pnl_percent?: number;
   realized_pnl: number;
   total_pnl: number;
+  pending_orders?: number;
+  max_open_exposure_usd?: number;
+  paper_automation_paused?: boolean;
 }
 
 export interface Exposure {
@@ -69,6 +75,7 @@ export interface StrategySettings {
   paper_mode: boolean;
   live_trading_enabled: boolean;
   automation_paused: boolean;
+  paper_automation_paused?: boolean;
   price_recovery_monitoring_enabled?: boolean;
   copy_source_exits?: boolean;
 }
@@ -170,6 +177,106 @@ export async function addTrackedTrader(walletAddress: string): Promise<string> {
     throw new Error(data.message || "Failed to add trader");
   }
   return data.message || "Trader added";
+}
+
+export async function setLiveCopyWallet(walletAddress: string): Promise<string> {
+  const query = new URLSearchParams({ wallet_address: walletAddress.trim() });
+  const res = await fetch(`${API_BASE}/api/source/traders/set?${query}`, { method: "POST" });
+  const data = await res.json();
+  if (!res.ok || data.status === "error") {
+    throw new Error(data.message || data.detail || "Failed to set live wallet");
+  }
+  return data.message || "Live copy wallet updated";
+}
+
+export interface PaperBacktestTrade {
+  title: string;
+  outcome: string;
+  side: string;
+  price: number;
+  entry_price?: number | null;
+  exit_price?: number | null;
+  current_price?: number | null;
+  at: string | null;
+  qty: number | null;
+  spent: number | null;
+  pnl: number | null;
+  status: string;
+  skip_reason: string | null;
+}
+
+export interface PaperBacktestResult {
+  wallet: string;
+  trades_seen: number;
+  unique_trades?: number;
+  copied: number;
+  closed: number;
+  skipped: number;
+  skip_reasons: Record<string, number>;
+  open_positions: number;
+  paper_balance: number;
+  realized_pnl: number;
+  unrealized_pnl?: number;
+  total_pnl?: number;
+  stake_usd: number;
+  max_exposure_usd?: number;
+  sports_only?: boolean;
+  scan?: {
+    pages?: number;
+    parsed?: number;
+    sports_trades?: number;
+    closed_unique?: number;
+  };
+  empty_reason?: string | null;
+  trade_log?: PaperBacktestTrade[];
+  recent_trades: PaperBacktestTrade[];
+}
+
+function apiError(data: { detail?: unknown; message?: string }, fallback: string) {
+  if (typeof data.detail === "string") return data.detail;
+  return data.message || fallback;
+}
+
+export async function setPaperCopyWallet(walletAddress: string): Promise<string> {
+  const query = new URLSearchParams({ wallet: walletAddress.trim() });
+  const res = await fetch(`${API_BASE}/api/paper/source?${query}`, { method: "POST" });
+  const data = await res.json();
+  if (!res.ok || data.status === "error") {
+    throw new Error(apiError(data, "Failed to set paper wallet"));
+  }
+  return data.wallet || walletAddress;
+}
+
+export async function removePaperCopyWallet(): Promise<string> {
+  const res = await fetch(`${API_BASE}/api/paper/source`, { method: "DELETE" });
+  const data = await res.json();
+  if (!res.ok || data.status === "error") {
+    throw new Error(apiError(data, "Failed to remove paper wallet"));
+  }
+  return data.message || "Paper wallet removed";
+}
+
+export async function runPaperBacktest(
+  walletAddress: string,
+  limit = 50
+): Promise<PaperBacktestResult> {
+  const query = new URLSearchParams({
+    wallet: walletAddress.trim(),
+    limit: String(limit),
+  });
+  const res = await fetch(`${API_BASE}/api/paper/backtest?${query}`, { method: "POST" });
+  const data = await res.json();
+  if (!res.ok || data.status === "error") {
+    throw new Error(apiError(data, "Failed to backtest wallet"));
+  }
+  return data;
+}
+
+export async function getPaperClosedPositions(): Promise<ClosedPosition[]> {
+  const res = await fetch(`${API_BASE}/api/paper/history`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to fetch paper history");
+  const data = await res.json();
+  return data.closed_positions || [];
 }
 
 export async function getStrategySettings(): Promise<StrategySettings> {
@@ -403,4 +510,19 @@ export async function resetPaperAccount(): Promise<void> {
     method: "POST",
   });
   if (!res.ok) throw new Error("Failed to reset paper account");
+}
+
+export async function pausePaperMonitoring(): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/paper/pause`, { method: "POST" });
+  if (!res.ok) throw new Error("Failed to pause paper monitoring");
+}
+
+export async function resumePaperMonitoring(): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/paper/resume`, { method: "POST" });
+  if (!res.ok) throw new Error("Failed to resume paper monitoring");
+}
+
+export async function paperEmergencyStop(): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/paper/emergency-stop`, { method: "POST" });
+  if (!res.ok) throw new Error("Failed to stop paper copies");
 }

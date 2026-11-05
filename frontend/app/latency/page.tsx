@@ -7,7 +7,7 @@ import {
   getSkippedSignals,
   type LiveLatencyStats,
 } from "@/lib/api";
-import { Button, Card, Empty, Page, Stat } from "../components/ui";
+import { Button, Card, Empty, Page, Stat, when } from "../components/ui";
 
 interface SkippedSignalsData {
   total_skipped: number;
@@ -176,7 +176,7 @@ export default function LatencyPage() {
                     <td className="py-3 pr-4 text-gray-900">{decision.outcome}</td>
                     <td className="py-3 pr-4 text-right tabular-nums">${decision.source_price.toFixed(4)}</td>
                     <td className="py-3 text-xs text-gray-500">
-                      {decision.checked_at ? new Date(decision.checked_at).toLocaleString() : "—"}
+                      {when(decision.checked_at)}
                     </td>
                   </tr>
                 ))}

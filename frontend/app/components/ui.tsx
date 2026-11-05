@@ -28,17 +28,26 @@ export function Page({
 export function Card({
   title,
   description,
+  action,
   children,
 }: {
   title?: string;
   description?: string;
+  action?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <section className="mb-6 rounded-xl border border-gray-200 bg-white p-5 sm:p-6">
-      {title && <h2 className="text-base font-semibold text-gray-900">{title}</h2>}
-      {description && <p className="mt-1 text-sm text-gray-500">{description}</p>}
-      <div className={title ? "mt-5" : ""}>{children}</div>
+      {(title || action) && (
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            {title && <h2 className="text-base font-semibold text-gray-900">{title}</h2>}
+            {description && <p className="mt-1 text-sm text-gray-500">{description}</p>}
+          </div>
+          {action}
+        </div>
+      )}
+      <div className={title || action ? "mt-5" : ""}>{children}</div>
     </section>
   );
 }
@@ -141,14 +150,23 @@ export function pnlClass(value: number | null | undefined) {
   return value >= 0 ? "text-emerald-600" : "text-red-600";
 }
 
+export function parseUtc(iso: string) {
+  const trimmed = iso.trim();
+  if (/[zZ]$/.test(trimmed) || /[+-]\d{2}:\d{2}$/.test(trimmed)) {
+    return new Date(trimmed);
+  }
+  return new Date(`${trimmed}Z`);
+}
+
 export function when(iso: string | null | undefined) {
   if (!iso) return "—";
-  const date = new Date(iso);
+  const date = parseUtc(iso);
   if (Number.isNaN(date.getTime())) return "—";
   return date.toLocaleString(undefined, {
     month: "short",
     day: "numeric",
     hour: "numeric",
     minute: "2-digit",
+    timeZoneName: "short",
   });
 }

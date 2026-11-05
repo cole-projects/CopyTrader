@@ -14,6 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from app.config import ExecutionMode
 from app.database import Base
 from app.models.order import Fill, Position
+from app.models.paper_trading import PaperAccount, PaperPosition
 from app.models.settings import StrategySettings
 import main as worker_main
 from executor import LiveExecutor
@@ -26,7 +27,14 @@ class SourceExitTests(unittest.TestCase):
     def setUp(self):
         engine = create_engine("sqlite://")
         Base.metadata.create_all(
-            engine, tables=[Position.__table__, Fill.__table__, StrategySettings.__table__]
+            engine,
+            tables=[
+                Position.__table__,
+                Fill.__table__,
+                StrategySettings.__table__,
+                PaperAccount.__table__,
+                PaperPosition.__table__,
+            ],
         )
         self.db = sessionmaker(bind=engine)()
         self.event = {"side": "SELL", "quantity": 5, "price": 0.6, "outcome": "Yes"}
@@ -57,9 +65,25 @@ class SourceExitTests(unittest.TestCase):
         closer.assert_not_called()
 
     def test_source_sell_closes_held_paper_position(self):
-        p = self.add(live=False)
+        p = PaperPosition(
+            id="paper-1",
+            test_wallet="0xabc",
+            market="m1",
+            outcome="Yes",
+            side="BUY",
+            quantity=10,
+            entry_price=0.4,
+            current_price=0.5,
+            entry_cost=4.0,
+            current_value=5.0,
+            status="OPEN",
+            opened_at=datetime.utcnow(),
+        )
+        self.db.add(p)
+        self.db.commit()
         worker_main.handle_source_exit(self.db, self.event, "0xabc", "m1", LIVE_OFF)
         self.assertEqual(p.status, "CLOSED")
+        self.assertAlmostEqual(p.unrealized_pnl, 2.0)
 
     def test_live_position_is_not_sold_while_live_trading_is_off(self):
         p = self.add(live=True)

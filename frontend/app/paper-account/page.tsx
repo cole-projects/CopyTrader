@@ -5,14 +5,25 @@ import {
   getPaperPositions,
   getPaperPortfolioSummary,
   getPaperBalance,
+  getPaperClosedPositions,
+  getStrategySettings,
   setupPaperAccount,
-  closePaperPosition,
   closeAllPaperPositions,
   resetPaperAccount,
+  runPaperBacktest,
+  pausePaperMonitoring,
+  resumePaperMonitoring,
+  paperEmergencyStop,
   Position,
   PortfolioSummary,
+  ClosedPosition,
+  PaperBacktestResult,
+  StrategySettings,
 } from "@/lib/api";
-import { Banner, Button, Card, Empty, Page, Stat, money, pnlClass } from "../components/ui";
+import Link from "next/link";
+import { WalletBar } from "../components/wallet-bar";
+import { ClosedPositionsCard } from "../components/closed-positions";
+import { Banner, Button, Card, Empty, Page, Stat, money, signedMoney, pnlClass, when } from "../components/ui";
 
 interface PaperBalance {
   current_balance: number;
@@ -22,31 +33,49 @@ interface PaperBalance {
   mode: string;
 }
 
+const WALLET_RE = /^0x[a-fA-F0-9]{40}$/;
+
 export default function PaperTradingPage() {
   const [positions, setPositions] = useState<Position[]>([]);
+  const [history, setHistory] = useState<ClosedPosition[]>([]);
   const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null);
   const [balance, setBalance] = useState<PaperBalance | null>(null);
+  const [settings, setSettings] = useState<StrategySettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
-  const [testWallet, setTestWallet] = useState("");
-  const [initialBalance, setInitialBalance] = useState("10000");
-  const [setupMode, setSetupMode] = useState(false);
+  const [warning, setWarning] = useState<string | null>(null);
   const [balanceEditMode, setBalanceEditMode] = useState(false);
   const [newBalance, setNewBalance] = useState("10000");
+  const [backtest, setBacktest] = useState<PaperBacktestResult | null>(null);
+  const [closeAllConfirm, setCloseAllConfirm] = useState(false);
+  const [emergencyConfirm, setEmergencyConfirm] = useState(false);
+  const [isPaperPaused, setIsPaperPaused] = useState(true);
+
+  const paperWallet =
+    balance?.test_wallet && WALLET_RE.test(balance.test_wallet) ? balance.test_wallet : "";
 
   const fetchData = async () => {
     try {
-      const [pos, port, bal] = await Promise.all([
+      const [pos, closed, port, bal, sett] = await Promise.all([
         getPaperPositions().catch(() => []),
+        getPaperClosedPositions().catch(() => []),
         getPaperPortfolioSummary().catch(() => null),
         getPaperBalance().catch(() => null),
+        getStrategySettings().catch(() => null),
       ]);
 
       setPositions(pos);
+      setHistory(closed);
       setPortfolio(port);
       setBalance(bal);
-      if (bal) setNewBalance(String(bal.available_funds || 10000));
+      setSettings(sett);
+      if (bal) setNewBalance(String(bal.available_funds ?? 10000));
+      if (port?.paper_automation_paused != null) {
+        setIsPaperPaused(Boolean(port.paper_automation_paused));
+      } else if (sett?.paper_automation_paused != null) {
+        setIsPaperPaused(Boolean(sett.paper_automation_paused));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load data");
     } finally {
@@ -57,75 +86,76 @@ export default function PaperTradingPage() {
   useEffect(() => {
     fetchData();
     const interval = setInterval(fetchData, 5000);
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") fetchData();
-    };
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () => {
-      clearInterval(interval);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-    };
+    return () => clearInterval(interval);
   }, []);
-
-  const handleSetupAccount = async () => {
-    if (!testWallet) {
-      setError("Please enter a test wallet address");
-      return;
-    }
-    try {
-      await setupPaperAccount(testWallet, parseFloat(initialBalance));
-      setSetupMode(false);
-      setSuccess("Paper account setup complete");
-      setTimeout(() => setSuccess(null), 3000);
-      await fetchData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to setup account");
-    }
-  };
-
-  const handleClosePosition = async (positionId: string, currentPrice: number) => {
-    try {
-      await closePaperPosition(positionId, currentPrice);
-      setSuccess("Position closed");
-      setTimeout(() => setSuccess(null), 3000);
-      await fetchData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to close position");
-    }
-  };
 
   const handleCloseAll = async () => {
     try {
-      await closeAllPaperPositions();
-      setSuccess("All positions closed");
-      setTimeout(() => setSuccess(null), 3000);
+      const result = await closeAllPaperPositions();
+      setCloseAllConfirm(false);
+      setSuccess(`Closed ${result.closed} paper positions`);
       await fetchData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to close all positions");
+      setError(err instanceof Error ? err.message : "Failed to close all paper positions");
+    }
+  };
+
+  const handlePause = async () => {
+    try {
+      await pausePaperMonitoring();
+      setIsPaperPaused(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to pause paper monitoring");
+    }
+  };
+
+  const handleResume = async () => {
+    try {
+      await resumePaperMonitoring();
+      setIsPaperPaused(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to resume paper monitoring");
+    }
+  };
+
+  const handleEmergencyStop = async () => {
+    try {
+      await paperEmergencyStop();
+      setEmergencyConfirm(false);
+      setIsPaperPaused(true);
+      setSuccess("Paper copies stopped. Existing paper positions stay open.");
+      await fetchData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to stop paper copies");
     }
   };
 
   const handleReset = async () => {
-    if (!confirm("Reset the paper account? This clears positions and P&L.")) return;
+    if (!confirm("Reset the paper account? This clears paper positions and P&L.")) return;
     try {
       await resetPaperAccount();
+      setBacktest(null);
       setSuccess("Paper account reset");
-      setTimeout(() => setSuccess(null), 3000);
       await fetchData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reset account");
+      setError(err instanceof Error ? err.message : "Failed to reset paper account");
     }
+  };
+
+  const handleResetBacktest = async () => {
+    setBacktest(null);
+    setWarning(null);
+    setSuccess("Backtest cleared. Paper monitoring positions were not changed.");
   };
 
   const handleUpdateBalance = async () => {
     try {
-      await setupPaperAccount(balance?.test_wallet || "test-trader", parseFloat(newBalance));
+      await setupPaperAccount(paperWallet || balance?.test_wallet || "paper", parseFloat(newBalance));
       setBalanceEditMode(false);
-      setSuccess("Balance updated");
-      setTimeout(() => setSuccess(null), 3000);
+      setSuccess("Paper balance updated");
       await fetchData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update balance");
+      setError(err instanceof Error ? err.message : "Failed to update paper balance");
     }
   };
 
@@ -137,168 +167,299 @@ export default function PaperTradingPage() {
     );
   }
 
+  const exposure = portfolio?.total_cost_open ?? 0;
+  const maxExposure = portfolio?.max_open_exposure_usd ?? settings?.paper_max_open_exposure_usd ?? 50;
+
   return (
-    <Page title="Paper" subtitle="Simulated copies. This is not live money.">
+    <Page title="Paper" subtitle="Monitor incoming paper copies from Settings, or backtest a wallet’s past NBA/NFL trades at your paper size.">
       {error && <Banner tone="bad">{error}</Banner>}
+      {warning && <Banner tone="warn">{warning}</Banner>}
       {success && <Banner tone="ok">{success}</Banner>}
 
-      {!setupMode && balance?.test_wallet === "Not set" ? (
-        <Card title="Set up a paper account" description="Use any label and a starting balance to track simulated fills.">
-          <Button onClick={() => setSetupMode(true)}>Set up</Button>
+      <Card
+        title="Monitoring"
+        description="Incoming paper copies follow this wallet from Settings. Pause, close, and emergency stop below do not place live orders."
+      >
+        {paperWallet ? (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="break-all font-mono text-sm text-gray-800">{paperWallet}</p>
+            <Link href="/settings?tab=paper" className="text-sm text-gray-600 underline">
+              Change in Settings
+            </Link>
+          </div>
+        ) : (
+          <Empty>
+            No paper wallet yet.{" "}
+            <Link href="/settings?tab=paper" className="underline">
+              Add one in Settings
+            </Link>{" "}
+            to monitor incoming trades.
+          </Empty>
+        )}
+      </Card>
+
+      <WalletBar
+        title="Backtest a wallet"
+        description="Replay unique closed NBA/NFL moneylines and spreads at your paper stake, including games held to 0/1. This does not change the monitored wallet or open paper positions."
+        current={paperWallet || null}
+        secondaryLabel="Backtest"
+        secondaryBusyLabel="Replaying…"
+        resetLabel="Reset backtest"
+        onSecondary={async (wallet) => {
+          const result = await runPaperBacktest(wallet);
+          setBacktest(result);
+          const unique = result.unique_trades ?? result.trade_log?.length ?? result.copied;
+          if (unique === 0) {
+            setSuccess(null);
+            const reason = result.empty_reason;
+            setWarning(
+              reason === "no_sports"
+                ? "Backtest ran. This wallet has no NBA/NFL moneyline or spread trades in the public history we loaded. Politics/IPO are not copied."
+                : "Backtest ran. NBA/NFL trades were found, but none are fully closed yet (sold, redeemed, or resolved at 0/1)."
+            );
+            return;
+          }
+          setWarning(null);
+          const pnl = result.total_pnl ?? result.realized_pnl;
+          setSuccess(
+            `Last ${unique} unique closed NBA/NFL trades at ${money(result.stake_usd)} stake: ${signedMoney(pnl)} P&L.`
+          );
+        }}
+        onReset={handleResetBacktest}
+      />
+
+      {backtest && (
+        <Card
+          title="Last backtest"
+          description={`Last ${backtest.unique_trades ?? backtest.trade_log?.length ?? backtest.copied} unique closed NBA/NFL trades at your ${money(backtest.stake_usd)} stake. Games he held to settlement count as closed at 0 or 1. Still-open games are left out.`}
+          action={
+            <Button variant="ghost" onClick={() => void handleResetBacktest()}>
+              Reset backtest
+            </Button>
+          }
+        >
+          <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div>
+              <p className="text-xs text-gray-500">Total P&L</p>
+              <p className={`text-lg font-semibold tabular-nums ${pnlClass(backtest.total_pnl ?? backtest.realized_pnl)}`}>
+                {signedMoney(backtest.total_pnl ?? backtest.realized_pnl)}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-gray-500">Realized</p>
+              <p className={`text-lg font-semibold tabular-nums ${pnlClass(backtest.realized_pnl)}`}>
+                {signedMoney(backtest.realized_pnl)}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-gray-500">Still open</p>
+              <p className="text-lg font-semibold tabular-nums">{backtest.open_positions}</p>
+            </div>
+            <div>
+              <p className="text-xs text-gray-500">Max exposure</p>
+              <p className="text-lg font-semibold tabular-nums">{money(backtest.max_exposure_usd)}</p>
+            </div>
+          </div>
+          <p className="mb-3 text-sm text-gray-500">
+            {backtest.unique_trades ?? backtest.copied} unique closed trades
+          </p>
+          <div className="max-h-[36rem] overflow-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-gray-100 text-left text-gray-500">
+                  <th className="pb-3 pr-4 font-medium">Market</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Spent</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Entry</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Exit</th>
+                  <th className="pb-3 text-right font-medium">P&L</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(backtest.trade_log || backtest.recent_trades || []).map((row, index) => {
+                  const mark = row.exit_price ?? row.current_price ?? row.price;
+                  return (
+                    <tr key={`${row.title}-${row.at}-${index}`} className="border-b border-gray-100 last:border-0">
+                      <td className="py-3 pr-4">
+                        <p className="font-medium text-gray-900">{row.title}</p>
+                        <p className="text-xs text-gray-500">
+                          {row.outcome}
+                          {row.at ? ` · ${when(row.at)}` : ""}
+                        </p>
+                      </td>
+                      <td className="py-3 pr-4 text-right tabular-nums">{money(row.spent)}</td>
+                      <td className="py-3 pr-4 text-right tabular-nums">{money(row.entry_price ?? row.price, 4)}</td>
+                      <td className="py-3 pr-4 text-right tabular-nums">{money(mark, 4)}</td>
+                      <td className={`py-3 text-right tabular-nums font-medium ${pnlClass(row.pnl)}`}>
+                        {signedMoney(row.pnl)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </Card>
-      ) : setupMode ? (
-        <Card title="Set up a paper account">
-          <div className="space-y-4">
-            <label className="block">
-              <span className="mb-1.5 block text-sm font-medium text-gray-900">Label</span>
-              <input
-                type="text"
-                placeholder="0x… or any name"
-                value={testWallet}
-                onChange={(e) => setTestWallet(e.target.value)}
-                className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 outline-none focus:border-gray-900"
-              />
-            </label>
-            <label className="block">
-              <span className="mb-1.5 block text-sm font-medium text-gray-900">Starting balance</span>
+      )}
+
+      <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <Stat
+          label="Connection"
+          value="Paper"
+          hint="Simulated fills. No Polymarket US orders."
+        />
+        <div className="rounded-xl border border-gray-200 bg-white p-5">
+          {balanceEditMode ? (
+            <>
+              <p className="text-sm text-gray-500">Paper funds</p>
               <input
                 type="number"
                 min="100"
-                max="100000"
-                value={initialBalance}
-                onChange={(e) => setInitialBalance(e.target.value)}
-                className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 outline-none focus:border-gray-900"
+                max="1000000"
+                value={newBalance}
+                onChange={(e) => setNewBalance(e.target.value)}
+                className="mt-2 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-gray-900"
               />
-            </label>
-            <div className="flex gap-2">
-              <Button onClick={handleSetupAccount}>Confirm</Button>
-              <Button variant="ghost" onClick={() => setSetupMode(false)}>
+              <div className="mt-3 flex gap-2">
+                <Button onClick={handleUpdateBalance}>Save</Button>
+                <Button variant="ghost" onClick={() => setBalanceEditMode(false)}>
+                  Cancel
+                </Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="text-sm text-gray-500">Balance</p>
+              <p className="mt-2 text-2xl font-semibold tracking-tight">{money(balance?.available_funds)}</p>
+              <button onClick={() => setBalanceEditMode(true)} className="mt-1 text-xs text-gray-500 underline">
+                Change paper funds
+              </button>
+            </>
+          )}
+        </div>
+        <Stat label="Pending orders" value={portfolio?.pending_orders || 0} />
+      </div>
+
+      <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <Stat label="Open positions" value={portfolio?.open_positions || 0} />
+        <Stat
+          label="Total P&L"
+          value={<span className={pnlClass(portfolio?.total_pnl)}>{signedMoney(portfolio?.total_pnl)}</span>}
+          hint={`Unrealized ${money(portfolio?.unrealized_pnl)} · realized ${money(portfolio?.realized_pnl)}`}
+        />
+        <Stat
+          label="Exposure"
+          value={money(exposure)}
+          hint={`of ${money(maxExposure)} max`}
+        />
+        <Stat
+          label="Trades"
+          value={portfolio?.total_trades_executed || 0}
+          hint={`${portfolio?.closed_positions || 0} closed`}
+        />
+      </div>
+
+      <Card
+        title="Controls"
+        description={
+          isPaperPaused
+            ? "Paper monitoring is stopped. New simulated copies are not being watched."
+            : "Paper monitoring is on. New NBA/NFL copies from this wallet use simulated money, not live orders."
+        }
+      >
+        <div className="flex flex-wrap gap-2">
+          {isPaperPaused ? (
+            <Button onClick={handleResume}>Resume monitoring</Button>
+          ) : (
+            <Button variant="secondary" onClick={handlePause}>
+              Stop monitoring
+            </Button>
+          )}
+
+          {closeAllConfirm ? (
+            <>
+              <Button variant="danger" onClick={handleCloseAll}>
+                Confirm close all
+              </Button>
+              <Button variant="ghost" onClick={() => setCloseAllConfirm(false)}>
                 Cancel
               </Button>
-            </div>
-          </div>
-        </Card>
-      ) : null}
+            </>
+          ) : (
+            <Button variant="secondary" onClick={() => setCloseAllConfirm(true)}>
+              Close all positions
+            </Button>
+          )}
 
-      {balance && balance.test_wallet !== "Not set" && (
-        <>
-          <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <Stat label="Paper wallet" value={<span className="break-all text-lg">{balance.test_wallet}</span>} />
-            <div className="rounded-xl border border-gray-200 bg-white p-5">
-              {balanceEditMode ? (
-                <>
-                  <p className="text-sm text-gray-500">New balance</p>
-                  <input
-                    type="number"
-                    min="100"
-                    max="1000000"
-                    value={newBalance}
-                    onChange={(e) => setNewBalance(e.target.value)}
-                    className="mt-2 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-gray-900"
-                  />
-                  <div className="mt-3 flex gap-2">
-                    <Button onClick={handleUpdateBalance}>Save</Button>
-                    <Button variant="ghost" onClick={() => setBalanceEditMode(false)}>
-                      Cancel
-                    </Button>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <p className="text-sm text-gray-500">Paper funds</p>
-                  <p className="mt-2 text-2xl font-semibold tracking-tight">{money(balance.available_funds)}</p>
-                  <button
-                    onClick={() => setBalanceEditMode(true)}
-                    className="mt-2 text-sm text-gray-600 underline"
-                  >
-                    Change balance
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-
-          <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <Stat label="Open positions" value={portfolio?.open_positions || 0} />
-            <Stat
-              label="Total P&L"
-              value={<span className={pnlClass(portfolio?.total_pnl)}>{money(portfolio?.total_pnl)}</span>}
-              hint={portfolio?.realized_pnl != null ? `Realized ${money(portfolio.realized_pnl)}` : undefined}
-            />
-            <Stat
-              label="Trades"
-              value={portfolio?.total_trades_executed || 0}
-              hint={`${portfolio?.closed_positions || 0} closed`}
-            />
-          </div>
-
-          <Card title="Controls">
-            <div className="flex flex-wrap gap-2">
-              <Button variant="secondary" onClick={handleCloseAll}>
-                Close all positions
+          {emergencyConfirm ? (
+            <>
+              <Button variant="danger" onClick={handleEmergencyStop}>
+                Confirm stop
               </Button>
-              <Button variant="ghost" onClick={handleReset}>
-                Reset account
+              <Button variant="ghost" onClick={() => setEmergencyConfirm(false)}>
+                Cancel
               </Button>
-            </div>
-          </Card>
+            </>
+          ) : (
+            <Button variant="danger" onClick={() => setEmergencyConfirm(true)}>
+              Emergency stop
+            </Button>
+          )}
 
-          <Card title="Open positions">
-            {positions.length === 0 ? (
-              <Empty>No open paper positions.</Empty>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-gray-100 text-left text-gray-500">
-                      <th className="pb-3 pr-4 font-medium">Market</th>
-                      <th className="pb-3 pr-4 font-medium">Side</th>
-                      <th className="pb-3 pr-4 text-right font-medium">Qty</th>
-                      <th className="pb-3 pr-4 text-right font-medium">Entry</th>
-                      <th className="pb-3 pr-4 text-right font-medium">Current</th>
-                      <th className="pb-3 pr-4 text-right font-medium">P&L</th>
-                      <th className="pb-3 font-medium">Close at</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {positions.map((pos) => (
-                      <tr key={pos.id} className="border-b border-gray-100 last:border-0">
-                        <td className="py-3 pr-4">
-                          <p className="font-medium text-gray-900">{pos.market}</p>
-                          <p className="text-xs text-gray-500">{pos.outcome}</p>
-                        </td>
-                        <td className="py-3 pr-4 text-gray-700">{pos.side}</td>
-                        <td className="py-3 pr-4 text-right tabular-nums">{pos.quantity.toFixed(2)}</td>
-                        <td className="py-3 pr-4 text-right tabular-nums">{money(pos.entry_price, 4)}</td>
-                        <td className="py-3 pr-4 text-right tabular-nums">
-                          {money(pos.current_price || pos.entry_price, 4)}
-                        </td>
-                        <td className={`py-3 pr-4 text-right tabular-nums font-medium ${pnlClass(pos.unrealized_pnl)}`}>
-                          {money(pos.unrealized_pnl)}
-                        </td>
-                        <td className="py-3">
-                          <input
-                            type="number"
-                            min="0.01"
-                            step="0.01"
-                            max="1"
-                            defaultValue={pos.current_price?.toFixed(4)}
-                            placeholder="Exit"
-                            onBlur={(e) => {
-                              if (e.target.value) handleClosePosition(pos.id, parseFloat(e.target.value));
-                            }}
-                            className="w-20 rounded-md border border-gray-300 px-2 py-1 text-xs outline-none focus:border-gray-900"
-                          />
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Card>
-        </>
-      )}
+          <Button variant="ghost" onClick={handleReset}>
+            Reset account
+          </Button>
+        </div>
+      </Card>
+
+      <Card title="Open positions" description="Current is the live Polymarket price. If that market already resolved, the lot is closed at 0 or 1.">
+        {positions.length === 0 ? (
+          <Empty>
+            No open paper positions. Resume monitoring and wait for a new NBA/NFL trade from the Settings wallet.
+            Backtest is separate and does not open these lots.
+          </Empty>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-gray-100 text-left text-gray-500">
+                  <th className="pb-3 pr-4 font-medium">Market</th>
+                  <th className="pb-3 pr-4 font-medium">Side</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Qty</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Spent</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Entry</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Current</th>
+                  <th className="pb-3 text-right font-medium">P&L</th>
+                </tr>
+              </thead>
+              <tbody>
+                {positions.map((pos) => (
+                  <tr key={pos.id} className="border-b border-gray-100 last:border-0">
+                    <td className="py-3 pr-4">
+                      <p className="font-medium text-gray-900">{pos.title || pos.market}</p>
+                      <p className="text-xs text-gray-500">{pos.outcome}</p>
+                    </td>
+                    <td className="py-3 pr-4 text-gray-700">{pos.side}</td>
+                    <td className="py-3 pr-4 text-right tabular-nums">{pos.quantity.toFixed(2)}</td>
+                    <td className="py-3 pr-4 text-right tabular-nums">{money(pos.entry_cost)}</td>
+                    <td className="py-3 pr-4 text-right tabular-nums">{money(pos.entry_price, 4)}</td>
+                    <td className="py-3 pr-4 text-right tabular-nums">
+                      {money(pos.current_price || pos.entry_price, 4)}
+                    </td>
+                    <td className={`py-3 text-right tabular-nums font-medium ${pnlClass(pos.unrealized_pnl)}`}>
+                      {signedMoney(pos.unrealized_pnl)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <ClosedPositionsCard
+        trades={history}
+        empty="No closed paper trades yet. Simulated copies close when that wallet sells or the game resolves."
+      />
     </Page>
   );
 }

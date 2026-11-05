@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.latency import LatencyRecord
 from app.models.settings import StrategySettings
+from app.timefmt import iso_utc
 
 router = APIRouter(prefix="/api/latency", tags=["latency"])
 
@@ -103,8 +104,8 @@ async def latency_events(db: Session = Depends(get_db)):
                 "actual_fill_price": row.actual_fill_price,
                 "detection_to_first_fill_ms": row.detection_to_first_fill_ms,
                 "detection_to_full_fill_ms": row.detection_to_full_fill_ms,
-                "first_detected_at": row.first_detected_at.isoformat() if row.first_detected_at else None,
-                "fully_filled_at": row.fully_filled_at.isoformat() if row.fully_filled_at else None,
+                "first_detected_at": iso_utc(row.first_detected_at),
+                "fully_filled_at": iso_utc(row.fully_filled_at),
             }
             for row in rows
         ],

@@ -10,6 +10,8 @@ class PaperPosition(Base):
 
     test_wallet = Column(String(255), nullable=True)
     market = Column(String(255))
+    condition_id = Column(String(255), nullable=True)
+    slug = Column(String(255), nullable=True)
     outcome = Column(String(255))
 
     side = Column(String(10))

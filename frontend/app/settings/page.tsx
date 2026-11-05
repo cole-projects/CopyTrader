@@ -6,7 +6,10 @@ import {
   removeTrackedTrader,
   getStrategySettings,
   getTrackedTraders,
+  getPaperBalance,
   updateStrategySettings,
+  setPaperCopyWallet,
+  removePaperCopyWallet,
   StrategySettings,
   TrackedTrader,
 } from "@/lib/api";
@@ -16,8 +19,13 @@ function shortWallet(wallet: string) {
   return wallet.length > 14 ? `${wallet.slice(0, 6)}…${wallet.slice(-4)}` : wallet;
 }
 
+const WALLET_RE = /^0x[a-fA-F0-9]{40}$/;
+
 const inputClass =
   "w-28 rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-900 outline-none focus:border-gray-900";
+
+const walletInputClass =
+  "w-full rounded-lg border border-gray-300 px-3 py-2 font-mono text-sm text-gray-900 outline-none focus:border-gray-900";
 
 export default function SettingsPage() {
   const [settings, setSettings] = useState<StrategySettings | null>(null);
@@ -26,19 +34,37 @@ export default function SettingsPage() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [traders, setTraders] = useState<TrackedTrader[]>([]);
-  const [traderWallet, setTraderWallet] = useState("");
+  const [liveWallet, setLiveWallet] = useState("");
+  const [paperWallet, setPaperWallet] = useState("");
+  const [paperSource, setPaperSource] = useState<string | null>(null);
   const [addingTrader, setAddingTrader] = useState(false);
+  const [savingPaperWallet, setSavingPaperWallet] = useState(false);
+  const [removingPaperWallet, setRemovingPaperWallet] = useState(false);
   const [removingTrader, setRemovingTrader] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"live" | "paper">("live");
+
+  const switchTab = (tab: "live" | "paper") => {
+    setActiveTab(tab);
+    const url = new URL(window.location.href);
+    url.searchParams.set("tab", tab);
+    window.history.replaceState({}, "", url);
+  };
 
   useEffect(() => {
     const tab = new URLSearchParams(window.location.search).get("tab");
     if (tab === "paper" || tab === "live") setActiveTab(tab);
 
-    const fetchSettings = async () => {
+    const load = async () => {
       try {
-        const data = await getStrategySettings().catch(() => null);
+        const [data, tracked, paper] = await Promise.all([
+          getStrategySettings().catch(() => null),
+          getTrackedTraders().catch(() => []),
+          getPaperBalance().catch(() => null),
+        ]);
         if (data) setSettings(data);
+        setTraders(tracked);
+        const source = paper?.test_wallet && WALLET_RE.test(paper.test_wallet) ? paper.test_wallet : null;
+        setPaperSource(source);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load settings");
       } finally {
@@ -46,15 +72,12 @@ export default function SettingsPage() {
       }
     };
 
-    fetchSettings();
-    getTrackedTraders()
-      .then(setTraders)
-      .catch(() => setTraders([]));
+    void load();
   }, []);
 
-  const handleAddTrader = async () => {
-    const wallet = traderWallet.trim();
-    if (!/^0x[a-fA-F0-9]{40}$/.test(wallet)) {
+  const handleAddLiveWallet = async () => {
+    const wallet = liveWallet.trim();
+    if (!WALLET_RE.test(wallet)) {
       setError("Enter a public wallet address that starts with 0x.");
       return;
     }
@@ -63,12 +86,54 @@ export default function SettingsPage() {
     try {
       const message = await addTrackedTrader(wallet);
       setTraders(await getTrackedTraders());
-      setTraderWallet("");
+      setLiveWallet("");
       setSuccess(message);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to add trader");
     } finally {
       setAddingTrader(false);
+    }
+  };
+
+  const handleSetPaperWallet = async () => {
+    const wallet = paperWallet.trim();
+    if (!WALLET_RE.test(wallet)) {
+      setError("Enter a public wallet address that starts with 0x.");
+      return;
+    }
+    setSavingPaperWallet(true);
+    setError(null);
+    try {
+      const saved = await setPaperCopyWallet(wallet);
+      setPaperSource(saved);
+      setPaperWallet("");
+      setSuccess("Paper wallet added");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to set paper wallet");
+    } finally {
+      setSavingPaperWallet(false);
+    }
+  };
+
+  const handleRemovePaperWallet = async () => {
+    if (!paperSource) return;
+    if (
+      !window.confirm(
+        `Stop watching ${paperSource}?\n\nAny paper positions already copied from this wallet stay open.`
+      )
+    ) {
+      return;
+    }
+    setRemovingPaperWallet(true);
+    setError(null);
+    try {
+      const message = await removePaperCopyWallet();
+      setPaperSource(null);
+      setSuccess(message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove paper wallet");
+    } finally {
+      setRemovingPaperWallet(false);
     }
   };
 
@@ -158,52 +223,10 @@ export default function SettingsPage() {
       {error && <Banner tone="bad">{error}</Banner>}
       {success && <Banner tone="ok">{success}</Banner>}
 
-      <Card title="Tracked wallets" description="The worker copies new NBA and NFL trades from these addresses.">
-        <div className="flex flex-col gap-3 sm:flex-row">
-          <input
-            type="text"
-            value={traderWallet}
-            onChange={(e) => setTraderWallet(e.target.value)}
-            placeholder="0x…"
-            className="w-full rounded-lg border border-gray-300 px-3 py-2 font-mono text-sm text-gray-900 outline-none focus:border-gray-900"
-          />
-          <Button onClick={handleAddTrader} disabled={addingTrader} className="sm:w-auto">
-            {addingTrader ? "Adding…" : "Add wallet"}
-          </Button>
-        </div>
-        <div className="mt-5 border-t border-gray-100 pt-4">
-          {traders.length === 0 ? (
-            <Empty>No wallets yet.</Empty>
-          ) : (
-            <ul className="space-y-2">
-              {traders.map((trader) => (
-                <li
-                  key={trader.wallet}
-                  className="flex items-center justify-between gap-3 rounded-lg bg-gray-50 px-3 py-2"
-                >
-                  <p className="truncate font-mono text-sm text-gray-800" title={trader.wallet}>
-                    {shortWallet(trader.wallet)}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveTrader(trader.wallet)}
-                    disabled={removingTrader === trader.wallet}
-                    aria-label={`Remove ${trader.wallet}`}
-                    className="rounded-md px-2 py-1 text-sm text-gray-500 hover:bg-white hover:text-red-600 disabled:opacity-50"
-                  >
-                    {removingTrader === trader.wallet ? "…" : "Remove"}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </Card>
-
-      <div className="mb-4 flex gap-1 rounded-lg bg-gray-100 p-1 w-fit">
+      <div className="mb-6 flex gap-1 rounded-lg bg-gray-100 p-1 w-fit">
         <button
           type="button"
-          onClick={() => setActiveTab("live")}
+          onClick={() => switchTab("live")}
           className={`rounded-md px-3 py-1.5 text-sm font-medium ${
             activeTab === "live" ? "bg-white text-gray-900 shadow-sm" : "text-gray-600 hover:text-gray-900"
           }`}
@@ -212,7 +235,7 @@ export default function SettingsPage() {
         </button>
         <button
           type="button"
-          onClick={() => setActiveTab("paper")}
+          onClick={() => switchTab("paper")}
           className={`rounded-md px-3 py-1.5 text-sm font-medium ${
             activeTab === "paper" ? "bg-white text-gray-900 shadow-sm" : "text-gray-600 hover:text-gray-900"
           }`}
@@ -224,9 +247,57 @@ export default function SettingsPage() {
       {activeTab === "live" && (
         <>
           <Card
-            title="Live copy size"
-            description="Used when live trading is on. This is real money."
+            title="Tracked wallets"
+            description="Live copies follow these public addresses. Saving a wallet does not place an order."
           >
+            <div className="flex flex-col gap-3 sm:flex-row">
+              <input
+                type="text"
+                value={liveWallet}
+                onChange={(e) => setLiveWallet(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleAddLiveWallet();
+                  }
+                }}
+                placeholder="0x…"
+                className={walletInputClass}
+              />
+              <Button onClick={handleAddLiveWallet} disabled={addingTrader} className="sm:w-auto">
+                {addingTrader ? "Adding…" : "Add live wallet"}
+              </Button>
+            </div>
+            <div className="mt-5 border-t border-gray-100 pt-4">
+              {traders.length === 0 ? (
+                <Empty>No live wallets yet.</Empty>
+              ) : (
+                <ul className="space-y-2">
+                  {traders.map((trader) => (
+                    <li
+                      key={trader.wallet}
+                      className="flex items-center justify-between gap-3 rounded-lg bg-gray-50 px-3 py-2"
+                    >
+                      <p className="truncate font-mono text-sm text-gray-800" title={trader.wallet}>
+                        {shortWallet(trader.wallet)}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveTrader(trader.wallet)}
+                        disabled={removingTrader === trader.wallet}
+                        aria-label={`Remove ${trader.wallet}`}
+                        className="rounded-md px-2 py-1 text-sm text-gray-500 hover:bg-white hover:text-red-600 disabled:opacity-50"
+                      >
+                        {removingTrader === trader.wallet ? "…" : "Remove"}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </Card>
+
+          <Card title="Live copy size" description="Used when live trading is on. This is real money.">
             <div className="divide-y divide-gray-100">
               <Field label="Stake per trade" hint="Dollars spent on each live copy">
                 <input
@@ -314,62 +385,110 @@ export default function SettingsPage() {
       )}
 
       {activeTab === "paper" && (
-        <Card
-          title="Paper copy size"
-          description="Used only while live trading is off. Does not spend real money."
-        >
-          <div className="divide-y divide-gray-100">
-            <Field label="Stake per trade" hint="Simulated dollars on each paper copy">
+        <>
+          <Card
+            title="Tracked wallets"
+            description="Paper monitoring follows this public address. Saving a wallet does not place an order."
+          >
+            <div className="flex flex-col gap-3 sm:flex-row">
               <input
-                type="number"
-                step="0.01"
-                min="0.01"
-                max="100"
-                value={settings.paper_fixed_stake_usd ?? 5}
-                onChange={(e) => handleChange("paper_fixed_stake_usd", parseFloat(e.target.value))}
-                className={inputClass}
+                type="text"
+                value={paperWallet}
+                onChange={(e) => setPaperWallet(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSetPaperWallet();
+                  }
+                }}
+                placeholder="0x…"
+                className={walletInputClass}
               />
-            </Field>
-            <Field label="Max open exposure" hint="Cap across open paper copies">
-              <input
-                type="number"
-                step="1"
-                min="1"
-                max="1000"
-                value={settings.paper_max_open_exposure_usd ?? 50}
-                onChange={(e) => handleChange("paper_max_open_exposure_usd", parseFloat(e.target.value))}
-                className={inputClass}
-              />
-            </Field>
-            <Field label="Max price difference" hint="Skip if the US price has moved more than this, in cents">
-              <input
-                type="number"
-                step="0.1"
-                min="0"
-                max="10"
-                value={settings.paper_max_price_difference_cents ?? 5}
-                onChange={(e) => handleChange("paper_max_price_difference_cents", parseFloat(e.target.value))}
-                className={inputClass}
-              />
-            </Field>
-            <Field label="Max signal age" hint="Ignore a source trade older than this, in seconds">
-              <input
-                type="number"
-                step="1"
-                min="15"
-                max="600"
-                value={settings.paper_max_signal_age_seconds ?? 180}
-                onChange={(e) => handleChange("paper_max_signal_age_seconds", parseInt(e.target.value, 10))}
-                className={inputClass}
-              />
-            </Field>
-          </div>
-          <div className="mt-6">
-            <Button onClick={handleSavePaper} disabled={saving}>
-              {saving ? "Saving…" : "Save paper settings"}
-            </Button>
-          </div>
-        </Card>
+              <Button onClick={handleSetPaperWallet} disabled={savingPaperWallet} className="sm:w-auto">
+                {savingPaperWallet ? "Adding…" : "Add paper wallet"}
+              </Button>
+            </div>
+            <div className="mt-5 border-t border-gray-100 pt-4">
+              {!paperSource ? (
+                <Empty>No paper wallets yet.</Empty>
+              ) : (
+                <ul className="space-y-2">
+                  <li className="flex items-center justify-between gap-3 rounded-lg bg-gray-50 px-3 py-2">
+                    <p className="truncate font-mono text-sm text-gray-800" title={paperSource}>
+                      {shortWallet(paperSource)}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void handleRemovePaperWallet()}
+                      disabled={removingPaperWallet}
+                      aria-label={`Remove ${paperSource}`}
+                      className="rounded-md px-2 py-1 text-sm text-gray-500 hover:bg-white hover:text-red-600 disabled:opacity-50"
+                    >
+                      {removingPaperWallet ? "…" : "Remove"}
+                    </button>
+                  </li>
+                </ul>
+              )}
+            </div>
+          </Card>
+
+          <Card
+            title="Paper copy size"
+            description="Used only while live trading is off. Does not spend real money."
+          >
+            <div className="divide-y divide-gray-100">
+              <Field label="Stake per trade" hint="Simulated dollars on each paper copy">
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max="100"
+                  value={settings.paper_fixed_stake_usd ?? 5}
+                  onChange={(e) => handleChange("paper_fixed_stake_usd", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Max open exposure" hint="Cap across open paper copies">
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  max="1000"
+                  value={settings.paper_max_open_exposure_usd ?? 50}
+                  onChange={(e) => handleChange("paper_max_open_exposure_usd", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Max price difference" hint="Skip if the US price has moved more than this, in cents">
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="10"
+                  value={settings.paper_max_price_difference_cents ?? 5}
+                  onChange={(e) => handleChange("paper_max_price_difference_cents", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Max signal age" hint="Ignore a source trade older than this, in seconds">
+                <input
+                  type="number"
+                  step="1"
+                  min="15"
+                  max="600"
+                  value={settings.paper_max_signal_age_seconds ?? 180}
+                  onChange={(e) => handleChange("paper_max_signal_age_seconds", parseInt(e.target.value, 10))}
+                  className={inputClass}
+                />
+              </Field>
+            </div>
+            <div className="mt-6">
+              <Button onClick={handleSavePaper} disabled={saving}>
+                {saving ? "Saving…" : "Save paper settings"}
+              </Button>
+            </div>
+          </Card>
+        </>
       )}
     </Page>
   );

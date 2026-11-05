@@ -1,0 +1,239 @@
+"""Copy new source trades onto the paper account with simulated money."""
+
+from __future__ import annotations
+
+import logging
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+import httpx
+from sqlalchemy.orm import Session
+
+from app.models.paper_trading import PaperAccount, PaperPosition
+from app.models.settings import StrategySettings
+from app.models.trader import TraderCursor
+from app.services.wallet_activity import (
+    DATA_API,
+    is_copyable_sports_trade,
+    normalize_wallet,
+    parse_trade_activity,
+)
+
+logger = logging.getLogger(__name__)
+_TICK_LOCK = threading.Lock()
+_LAST_TICK = 0.0
+_TICK_EVERY = 7.0
+_WORKER = Path(__file__).resolve().parents[3] / "worker"
+
+
+def _sports_match(event: dict):
+    if str(_WORKER) not in sys.path:
+        sys.path.insert(0, str(_WORKER))
+    from sports import SportsMatcher
+
+    slug = event.get("slug") or ""
+    matcher = SportsMatcher(httpx.Client(timeout=10.0, headers={"User-Agent": "CopyTrader/paper"}))
+    if not matcher.handles(slug):
+        return None
+    return matcher.match(
+        event.get("international_market_id") or "",
+        slug,
+        event.get("outcome") or "",
+    )
+
+
+def _paper_cursor_key(wallet: str) -> str:
+    """Keep paper's start point off the live worker cursor for the same 0x."""
+    return f"paper:{wallet}"
+
+
+def _watermark(db: Session, wallet: str) -> datetime | None:
+    row = db.query(TraderCursor).filter_by(wallet_address=_paper_cursor_key(wallet)).first()
+    return row.last_processed_timestamp if row else None
+
+
+def _save_watermark(db: Session, wallet: str, seen_at: datetime) -> None:
+    key = _paper_cursor_key(wallet)
+    row = db.query(TraderCursor).filter_by(wallet_address=key).first()
+    if row:
+        row.last_processed_timestamp = seen_at
+    else:
+        db.add(TraderCursor(wallet_address=key, last_processed_timestamp=seen_at))
+    db.commit()
+
+
+def poll_new_source_trades(db: Session, wallet: str) -> list[dict]:
+    """New TRADE/REDEEM rows after the paper watermark. First poll only sets the start point."""
+    watermark = _watermark(db, wallet)
+    response = httpx.get(
+        f"{DATA_API}/v2/activity",
+        params={"user": wallet, "limit": 100},
+        headers={"User-Agent": "CopyTrader/paper"},
+        timeout=15.0,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    rows = payload.get("data") if isinstance(payload, dict) else payload
+    rows = rows if isinstance(rows, list) else []
+    parsed = [parse_trade_activity(row, wallet) for row in rows if isinstance(row, dict)]
+    parsed = [event for event in parsed if event]
+    if not parsed:
+        if watermark is None:
+            _save_watermark(db, wallet, datetime.utcnow())
+        return []
+    newest = max(event["source_timestamp"] for event in parsed)
+    if watermark is None:
+        _save_watermark(db, wallet, newest)
+        logger.info("Paper monitor start point set for %s; older trades ignored", wallet)
+        return []
+    fresh = [event for event in parsed if event["source_timestamp"] > watermark]
+    fresh.sort(key=lambda event: event["source_timestamp"] or datetime.min)
+    if newest > watermark:
+        _save_watermark(db, wallet, newest)
+    return fresh
+
+
+def _open_paper_lot(db: Session, event: dict, account: PaperAccount, stake: float) -> dict | None:
+    price = float(event.get("price") or 0)
+    if price <= 0:
+        return None
+    cost = stake
+    qty = stake / price
+    if (account.current_balance or 0) < cost:
+        logger.info("Paper copy skipped: need $%.2f, have $%.2f", cost, account.current_balance or 0)
+        return None
+    now = datetime.utcnow()
+    position = PaperPosition(
+        id=str(uuid.uuid4()),
+        test_wallet=event.get("source_trader_wallet"),
+        market=event.get("title") or event.get("slug") or "Unknown market",
+        condition_id=event.get("international_market_id") or None,
+        slug=event.get("slug") or None,
+        outcome=event.get("outcome") or "Yes",
+        side="BUY",
+        quantity=qty,
+        entry_price=price,
+        current_price=price,
+        entry_cost=cost,
+        current_value=cost,
+        unrealized_pnl=0.0,
+        status="OPEN",
+        opened_at=event.get("source_timestamp") or now,
+    )
+    db.add(position)
+    account.current_balance = (account.current_balance or 0) - cost
+    account.total_trades = (account.total_trades or 0) + 1
+    db.commit()
+    return {"position_id": position.id, "entry_price": price, "entry_cost_usd": cost}
+
+
+def _close_paper_lot(db: Session, event: dict, account: PaperAccount) -> int:
+    cid = (event.get("international_market_id") or "").strip()
+    outcome = (event.get("outcome") or "").strip()
+    held = (
+        db.query(PaperPosition)
+        .filter_by(status="OPEN", condition_id=cid, outcome=outcome)
+        .all()
+    )
+    if not held and event.get("title"):
+        held = (
+            db.query(PaperPosition)
+            .filter_by(status="OPEN", market=event.get("title"), outcome=outcome)
+            .all()
+        )
+    price = float(event.get("price") or 0)
+    closed = 0
+    for position in held:
+        exit_value = (position.quantity or 0) * price
+        pnl = exit_value - (position.entry_cost or 0)
+        position.current_price = price
+        position.current_value = exit_value
+        position.unrealized_pnl = pnl
+        position.status = "CLOSED"
+        position.closed_at = datetime.utcnow()
+        account.realized_pnl = (account.realized_pnl or 0) + pnl
+        account.current_balance = (account.current_balance or 0) + exit_value
+        closed += 1
+    if closed:
+        db.commit()
+    return closed
+
+
+def copy_new_paper_trades(
+    db: Session,
+    events: list[dict] | None = None,
+    match=None,
+    force: bool = False,
+) -> dict:
+    """Pull new source trades into simulated paper lots. No live orders."""
+    global _LAST_TICK
+    now = time.monotonic()
+    if not force and now - _LAST_TICK < _TICK_EVERY:
+        return {"copied": 0, "closed": 0, "skipped": 0, "reason": "throttled"}
+    if not _TICK_LOCK.acquire(blocking=False):
+        return {"copied": 0, "closed": 0, "skipped": 0, "reason": "busy"}
+    try:
+        strategy = db.query(StrategySettings).filter_by(id="singleton").first()
+        if strategy is None or bool(strategy.paper_automation_paused):
+            return {"copied": 0, "closed": 0, "skipped": 0, "reason": "paused"}
+        account = db.query(PaperAccount).filter_by(id="singleton").first()
+        wallet = normalize_wallet(account.test_wallet if account else None)
+        if not account or not wallet:
+            return {"copied": 0, "closed": 0, "skipped": 0, "reason": "no_wallet"}
+        stake, max_exposure, _, _ = strategy.copy_limits(live=False)
+        try:
+            incoming = events if events is not None else poll_new_source_trades(db, wallet)
+        except httpx.HTTPError as exc:
+            logger.warning("Paper monitor poll failed: %s", exc)
+            return {"copied": 0, "closed": 0, "skipped": 0, "reason": "poll_failed"}
+        copied = 0
+        closed = 0
+        skipped = 0
+        match_fn = match or _sports_match
+        for event in incoming:
+            cid = (event.get("international_market_id") or "").strip()
+            outcome = (event.get("outcome") or "").strip()
+            if event.get("side") == "SELL":
+                closed += _close_paper_lot(db, event, account)
+                continue
+            if not is_copyable_sports_trade(event):
+                skipped += 1
+                continue
+            existing = (
+                db.query(PaperPosition)
+                .filter_by(status="OPEN", condition_id=cid, outcome=outcome)
+                .first()
+            )
+            if existing:
+                skipped += 1
+                continue
+            open_cost = sum(
+                pos.entry_cost or 0
+                for pos in db.query(PaperPosition).filter_by(status="OPEN").all()
+            )
+            if open_cost + stake > max_exposure + 1e-9:
+                skipped += 1
+                continue
+            try:
+                found = match_fn(event)
+            except Exception:
+                logger.warning("Paper sports match failed", exc_info=True)
+                skipped += 1
+                continue
+            if found is None:
+                skipped += 1
+                continue
+            if _open_paper_lot(db, event, account, stake):
+                copied += 1
+            else:
+                skipped += 1
+        _LAST_TICK = time.monotonic()
+        if copied or closed:
+            logger.info("Paper monitor copied %s, closed %s, skipped %s", copied, closed, skipped)
+        return {"copied": copied, "closed": closed, "skipped": skipped, "reason": None}
+    finally:
+        _TICK_LOCK.release()

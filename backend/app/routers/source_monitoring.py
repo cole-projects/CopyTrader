@@ -12,6 +12,8 @@ from app.database import get_db
 from app.models.trader import TrackedTrader, TraderCursor
 from app.models.signal import SourceTradeEvent
 from app.adapters.polymarket_client import PolymarketClient
+from app.services.wallet_activity import normalize_wallet
+from app.timefmt import iso_utc
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/source", tags=["source_monitoring"])
@@ -63,6 +65,42 @@ async def add_tracked_trader(
         return {"status": "error", "message": str(e)}
 
 
+@router.post("/traders/set")
+async def set_tracked_trader(wallet_address: str, db: Session = Depends(get_db)):
+    """Replace the live copy source with one wallet. Does not place an order."""
+    cleaned = normalize_wallet(wallet_address)
+    if not cleaned:
+        return {
+            "status": "error",
+            "message": "Enter a public wallet address that starts with 0x.",
+        }
+    try:
+        for trader in db.query(TrackedTrader).all():
+            trader.is_active = False
+        existing = db.query(TrackedTrader).filter_by(wallet_address=cleaned).first()
+        if existing:
+            existing.is_active = True
+        else:
+            db.add(
+                TrackedTrader(
+                    wallet_address=cleaned,
+                    platform="polymarket_international",
+                    is_active=True,
+                )
+            )
+            db.add(TraderCursor(wallet_address=cleaned))
+        db.commit()
+        return {
+            "status": "ok",
+            "message": "Live copy wallet updated",
+            "wallet": cleaned,
+        }
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Error setting trader: {e}")
+        return {"status": "error", "message": str(e)}
+
+
 @router.get("/traders")
 async def list_tracked_traders(
     active_only: bool = True,
@@ -81,7 +119,7 @@ async def list_tracked_traders(
                 "wallet": t.wallet_address,
                 "nickname": t.nickname,
                 "is_active": t.is_active,
-                "last_seen": t.last_seen_event_time.isoformat() if t.last_seen_event_time else None,
+                "last_seen": iso_utc(t.last_seen_event_time),
             }
             for t in traders
         ],
@@ -230,8 +268,8 @@ async def get_source_events(
                 "side": e.side,
                 "quantity": e.quantity,
                 "price": e.price,
-                "source_timestamp": e.source_timestamp.isoformat() if e.source_timestamp else None,
-                "detected_at": e.first_detected_at.isoformat() if e.first_detected_at else None,
+                "source_timestamp": iso_utc(e.source_timestamp),
+                "detected_at": iso_utc(e.first_detected_at),
             }
             for e in events
         ],

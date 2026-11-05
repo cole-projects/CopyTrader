@@ -25,6 +25,7 @@ class StrategySettings(Base):
     copy_mode = Column(String(50), default="single_trader")
     copy_source_exits = Column(Boolean, default=True)
     automation_paused = Column(Boolean, default=True)
+    paper_automation_paused = Column(Boolean, default=True)
 
     active_trader_wallet = Column(String(255), nullable=True)
 

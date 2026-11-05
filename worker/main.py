@@ -1,6 +1,7 @@
 import sys
 import time
 import logging
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "backend"))
@@ -9,7 +10,10 @@ from app.database import SessionLocal
 from app.config import read_execution_mode
 from app.models.order import Position
 from app.models.settings import StrategySettings
+from app.models.paper_trading import PaperAccount, PaperPosition
 from app.models.trader import TrackedTrader
+from app.services.paper_copy import copy_new_paper_trades
+from app.services.wallet_activity import normalize_wallet
 from app.services.position_closer import close_positions, reconcile_settled_live_positions
 from app.services.position_marks import load_us_positions
 from monitor import SourceTradeMonitor
@@ -32,6 +36,50 @@ def handle_source_exit(db, event, wallet, us_market_id, execution_mode, outcome=
     strategy = db.query(StrategySettings).filter_by(id="singleton").first()
     if strategy is not None and strategy.copy_source_exits is False:
         logger.info(f"{label} → SOURCE_EXIT_COPY_OFF")
+        return
+
+    if not execution_mode.allows_live_orders:
+        paper_held = (
+            db.query(PaperPosition)
+            .filter_by(
+                test_wallet=wallet,
+                condition_id=event.get("international_market_id"),
+                outcome=event.get("outcome") or outcome,
+                status="OPEN",
+            )
+            .all()
+        )
+        if not paper_held:
+            paper_held = (
+                db.query(PaperPosition)
+                .filter_by(
+                    test_wallet=wallet,
+                    market=us_market_id,
+                    outcome=outcome,
+                    status="OPEN",
+                )
+                .all()
+            )
+        if not paper_held:
+            logger.info(f"{label} → SOURCE_EXIT_NOT_HELD")
+            return
+        account = db.query(PaperAccount).filter_by(id="singleton").first()
+        price = float(event.get("price") or 0)
+        for position in paper_held:
+            exit_value = (position.quantity or 0) * price
+            pnl = exit_value - (position.entry_cost or 0)
+            position.current_price = price
+            position.current_value = exit_value
+            position.unrealized_pnl = pnl
+            position.status = "CLOSED"
+            position.closed_at = datetime.utcnow()
+            if account:
+                account.realized_pnl = (account.realized_pnl or 0) + pnl
+                account.current_balance = (account.current_balance or 0) + exit_value
+            logger.info(
+                f"  ✓ Source exited → closed {position.market} [PAPER] P&L ${pnl:.2f}"
+            )
+        db.commit()
         return
 
     held = db.query(Position).filter_by(
@@ -98,15 +146,20 @@ def main():
             except Exception:
                 logger.warning("Could not reconcile settled US positions", exc_info=True)
             strategy = db.query(StrategySettings).filter_by(id="singleton").first()
-            monitoring_paused = True if strategy is None else bool(strategy.automation_paused)
-            if monitoring_paused:
+            execution_mode = read_execution_mode()
+            live_paused = strategy is None or bool(strategy.automation_paused)
+            paper_paused = strategy is None or (
+                True if strategy.paper_automation_paused is None else bool(strategy.paper_automation_paused)
+            )
+            run_live = execution_mode.allows_live_orders and not live_paused
+            run_paper = not paper_paused
+            if not run_live and not run_paper:
                 if not monitoring_paused_logged:
                     logger.info("Monitoring paused. New trades will not be polled.")
                     monitoring_paused_logged = True
                 time.sleep(poll_interval)
                 continue
             monitoring_paused_logged = False
-            execution_mode = read_execution_mode()
             mode_key = (execution_mode.paper_mode, execution_mode.live_trading)
             if mode_key != last_mode:
                 if execution_mode.allows_live_orders:
@@ -121,15 +174,31 @@ def main():
                 # Market sync would happen here (requires API keys)
                 logger.info("Market catalog sync would run here (requires API credentials)")
 
-            # Monitor wallets saved from Settings
-            traders = db.query(TrackedTrader).filter_by(is_active=True).all()
-            if not traders:
-                logger.info("No tracked traders. Add a wallet in Settings.")
+            # Live uses live stake/exposure. Paper uses paper stake/exposure.
+            wallets = []
+            if run_live:
+                wallets = [
+                    trader.wallet_address
+                    for trader in db.query(TrackedTrader).filter_by(is_active=True).all()
+                ]
+            if run_paper:
+                try:
+                    tick = copy_new_paper_trades(db, force=True)
+                    if tick.get("copied") or tick.get("closed"):
+                        logger.info(
+                            "Paper tick copied %s closed %s at paper size",
+                            tick.get("copied"),
+                            tick.get("closed"),
+                        )
+                except Exception:
+                    logger.warning("Paper copy tick failed", exc_info=True)
+            if run_live and not wallets:
+                logger.info("No live copy wallet set. Add one on Settings.")
+            if not run_live:
                 time.sleep(poll_interval)
                 continue
 
-            for trader in traders:
-                test_wallet = trader.wallet_address
+            for test_wallet in wallets:
                 try:
                     events = monitor.monitor_wallet(test_wallet)
                 except Exception as e:
@@ -173,7 +242,14 @@ def main():
                         continue
 
                     if (event.get("side") or "").upper() == "SELL":
-                        handle_source_exit(db, event, test_wallet, verified.us_market_id, execution_mode, outcome)
+                        handle_source_exit(
+                            db,
+                            event,
+                            test_wallet,
+                            verified.us_market_id,
+                            execution_mode,
+                            event.get("outcome") or outcome,
+                        )
                         continue
 
                     quote = executable_outcome_price(
@@ -201,6 +277,7 @@ def main():
                         us_market_min_qty=verified.minimum_qty,
                         us_market_price_tick=verified.tick_size,
                         side=event["side"],
+                        for_live=True,
                     )
 
                     if not risk_eval.eligible:
@@ -235,8 +312,8 @@ def main():
                         execution = paper_executor.execute_signal(
                             source_trader_wallet=test_wallet,
                             international_market_id=intl_market_id,
-                            outcome=outcome,
-                            us_market_id=verified.us_market_id,
+                            outcome=event.get("outcome") or outcome,
+                            us_market_id=event.get("title") or verified.us_market_id,
                             side=event["side"],
                             source_price=source_price,
                             current_us_price=quote if quote is not None else source_price,

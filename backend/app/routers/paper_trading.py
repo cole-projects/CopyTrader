@@ -1,9 +1,23 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from datetime import datetime
 from uuid import uuid4
 from app.database import get_db
 from app.models.paper_trading import PaperPosition, PaperOrder, PaperAccount
+from app.models.settings import StrategySettings
+from app.services.paper_backtest import clear_paper_source, run_paper_backtest, set_paper_source
+from app.services.paper_copy import copy_new_paper_trades
+from app.services.paper_marks import mark_paper_positions
+from app.timefmt import iso_utc
+
+
+def _paper_strategy(db: Session) -> StrategySettings:
+    strategy = db.query(StrategySettings).filter_by(id="singleton").first()
+    if not strategy:
+        strategy = StrategySettings(id="singleton", paper_automation_paused=True)
+        db.add(strategy)
+        db.flush()
+    return strategy
 
 router = APIRouter(prefix="/api/paper", tags=["paper_trading"])
 
@@ -11,6 +25,8 @@ router = APIRouter(prefix="/api/paper", tags=["paper_trading"])
 @router.get("/positions")
 async def get_paper_positions(db: Session = Depends(get_db)):
     """Get all open paper trading positions."""
+    copy_new_paper_trades(db)
+    mark_paper_positions(db)
     positions = db.query(PaperPosition).filter_by(status="OPEN").all()
 
     return {
@@ -23,9 +39,10 @@ async def get_paper_positions(db: Session = Depends(get_db)):
                 "side": p.side,
                 "quantity": p.quantity,
                 "entry_price": p.entry_price,
+                "entry_cost": p.entry_cost,
                 "current_price": p.current_price or p.entry_price,
                 "unrealized_pnl": p.unrealized_pnl or 0,
-                "opened_at": p.opened_at.isoformat() if p.opened_at else None,
+                "opened_at": iso_utc(p.opened_at),
             }
             for p in positions
         ],
@@ -45,22 +62,33 @@ async def get_paper_portfolio_summary(db: Session = Depends(get_db)):
             "realized_pnl": 0.0,
             "unrealized_pnl": 0.0,
             "total_pnl": 0.0,
+            "total_cost_open": 0.0,
+            "pending_orders": 0,
+            "max_open_exposure_usd": 50.0,
+            "paper_automation_paused": True,
         }
 
-    open_positions = db.query(PaperPosition).filter_by(status="OPEN").count()
+    copy_new_paper_trades(db)
+    mark_paper_positions(db)
+    db.refresh(account)
+    open_rows = db.query(PaperPosition).filter_by(status="OPEN").all()
     closed_positions = db.query(PaperPosition).filter_by(status="CLOSED").count()
-
-    unrealized = 0.0
-    for pos in db.query(PaperPosition).filter_by(status="OPEN").all():
-        unrealized += pos.unrealized_pnl or 0
+    pending_orders = db.query(PaperOrder).filter_by(status="PENDING").count()
+    unrealized = sum(pos.unrealized_pnl or 0 for pos in open_rows)
+    exposure = sum(pos.entry_cost or 0 for pos in open_rows)
+    strategy = _paper_strategy(db)
 
     return {
-        "open_positions": open_positions,
+        "open_positions": len(open_rows),
         "closed_positions": closed_positions,
         "total_trades_executed": account.total_trades,
         "realized_pnl": account.realized_pnl,
         "unrealized_pnl": unrealized,
         "total_pnl": account.realized_pnl + unrealized,
+        "total_cost_open": exposure,
+        "pending_orders": pending_orders,
+        "max_open_exposure_usd": strategy.paper_max_open_exposure_usd or 50.0,
+        "paper_automation_paused": bool(strategy.paper_automation_paused),
     }
 
 
@@ -271,4 +299,110 @@ async def reset_paper_account(db: Session = Depends(get_db)):
     return {
         "status": "ok",
         "message": "Paper account reset",
+    }
+
+
+@router.get("/history")
+async def paper_history(db: Session = Depends(get_db)):
+    closed = (
+        db.query(PaperPosition)
+        .filter_by(status="CLOSED")
+        .order_by(PaperPosition.closed_at.desc(), PaperPosition.opened_at.desc())
+        .all()
+    )
+    return {
+        "count": len(closed),
+        "closed_positions": [
+            {
+                "id": p.id,
+                "market": p.market,
+                "outcome": p.outcome,
+                "side": p.side,
+                "quantity": p.quantity,
+                "entry_price": p.entry_price,
+                "entry_cost": p.entry_cost,
+                "exit_price": p.current_price,
+                "exit_value": p.current_value,
+                "pnl": p.unrealized_pnl,
+                "opened_at": iso_utc(p.opened_at),
+                "closed_at": iso_utc(p.closed_at),
+            }
+            for p in closed
+        ],
+    }
+
+
+@router.post("/source")
+async def set_paper_copy_source(wallet: str, db: Session = Depends(get_db)):
+    try:
+        account = set_paper_source(db, wallet)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok", "wallet": account.test_wallet}
+
+
+@router.delete("/source")
+async def clear_paper_copy_source(db: Session = Depends(get_db)):
+    account = clear_paper_source(db)
+    return {
+        "status": "ok",
+        "wallet": account.test_wallet,
+        "message": "Paper wallet removed. Existing paper positions stay open.",
+    }
+
+
+@router.post("/backtest")
+async def paper_backtest(
+    wallet: str,
+    limit: int = 50,
+    sports_only: bool = True,
+    db: Session = Depends(get_db),
+):
+    try:
+        return run_paper_backtest(db, wallet, limit=limit, sports_only=sports_only)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not load that wallet: {exc}") from exc
+
+
+@router.post("/pause")
+async def pause_paper_monitoring(db: Session = Depends(get_db)):
+    strategy = _paper_strategy(db)
+    strategy.paper_automation_paused = True
+    db.commit()
+    return {
+        "status": "ok",
+        "message": "Paper monitoring paused. Existing paper positions stay open.",
+        "paper_automation_paused": True,
+    }
+
+
+@router.post("/resume")
+async def resume_paper_monitoring(db: Session = Depends(get_db)):
+    strategy = _paper_strategy(db)
+    strategy.paper_automation_paused = False
+    db.commit()
+    tick = copy_new_paper_trades(db, force=True)
+    return {
+        "status": "ok",
+        "message": "Paper monitoring resumed",
+        "paper_automation_paused": False,
+        "copied": tick.get("copied", 0),
+    }
+
+
+@router.post("/emergency-stop")
+async def paper_emergency_stop(db: Session = Depends(get_db)):
+    strategy = _paper_strategy(db)
+    strategy.paper_automation_paused = True
+    pending = db.query(PaperOrder).filter_by(status="PENDING").all()
+    for order in pending:
+        order.status = "CANCELLED"
+    db.commit()
+    return {
+        "status": "ok",
+        "message": "Paper emergency stop. New paper copies are blocked.",
+        "paper_automation_paused": True,
+        "pending_cancelled": len(pending),
     }

@@ -6,6 +6,7 @@ from app.adapters.polymarket_us import PolymarketUSClient, PolymarketUSError
 from app.config import read_execution_mode, settings
 from app.models.latency import LatencyRecord
 from app.models.order import OrderRequest, Fill, Position
+from app.models.paper_trading import PaperAccount, PaperOrder, PaperPosition
 from app.models.signal import CopyOpportunity
 from app.models.settings import StrategySettings
 from pricing import build_live_order, normalize_outcome
@@ -57,88 +58,61 @@ class PaperExecutor:
         fill_id = str(uuid.uuid4())
 
         try:
-            # 1. Create order request
             fixed_stake, _, _, _ = self.strategy.copy_limits(live=False)
-
-            # Calculate quantity (simple: stake / price)
             quantity = fixed_stake / current_price
+            fill_price = current_price
+            cost = quantity * fill_price
 
-            order = OrderRequest(
+            account = self.db.query(PaperAccount).filter_by(id="singleton").first()
+            if not account:
+                account = PaperAccount(id="singleton")
+                self.db.add(account)
+                self.db.flush()
+            if (account.current_balance or 0) < cost:
+                logger.info(
+                    f"Paper copy skipped: need ${cost:.2f}, have ${account.current_balance:.2f}"
+                )
+                return None
+
+            order = PaperOrder(
                 id=order_id,
-                copy_opportunity_id="opp_" + order_id,
-                us_market_id=us_market_id,
+                test_wallet=source_trader_wallet,
+                market=us_market_id,
                 outcome=outcome,
                 side=side,
                 quantity=quantity,
                 limit_price=current_price,
                 budget_usd=fixed_stake,
-                status="SUBMITTED",
+                status="FILLED",
                 submitted_at=now,
-            )
-            self.db.add(order)
-            self.db.flush()
-
-            # 2. Simulate fill with realistic behavior
-            fill_price, fill_status = self._simulate_fill(
-                side=side,
-                limit_price=current_price,
-                source_price=source_price,
-                quantity=quantity,
-                budget=fixed_stake,
-            )
-
-            if fill_status != "FILLED":
-                # Order didn't fill - mark as pending
-                order.status = "PENDING"
-                self.db.commit()
-                logger.warning(
-                    f"Paper order {order_id} not filled (simulated rejection)"
-                )
-                return None
-
-            # 3. Record fill
-            fill = Fill(
-                id=fill_id,
-                order_request_id=order_id,
-                us_market_id=us_market_id,
-                outcome=outcome,
-                side=side,
-                quantity=quantity,
-                fill_price=fill_price,
-                fill_amount_usd=quantity * fill_price,
-                is_partial="no",
                 filled_at=now,
             )
-            self.db.add(fill)
-
-            # 4. Create position
-            position = Position(
+            self.db.add(order)
+            position = PaperPosition(
                 id=position_id,
-                source_trader_wallet=source_trader_wallet,
-                us_market_id=us_market_id,
+                test_wallet=source_trader_wallet,
+                market=us_market_id,
+                condition_id=international_market_id or None,
                 outcome=outcome,
                 side=side,
-                quantity_held=quantity,
+                quantity=quantity,
                 entry_price=fill_price,
                 current_price=fill_price,
-                entry_cost_usd=quantity * fill_price,
-                current_value_usd=quantity * fill_price,
-                pnl_usd=0.0,
+                entry_cost=cost,
+                current_value=cost,
+                unrealized_pnl=0.0,
                 status="OPEN",
                 opened_at=now,
             )
             self.db.add(position)
-
-            # 5. Update order status
-            order.status = "FILLED"
-            order.acknowledged_at = now + timedelta(milliseconds=50)  # Mock latency
-
+            account.current_balance = (account.current_balance or 0) - cost
+            account.total_trades = (account.total_trades or 0) + 1
             self.db.commit()
 
             logger.info(
                 f"Paper trade executed: {position_id} | "
                 f"{side} {quantity:.2f} @ ${fill_price:.4f} | "
-                f"Cost: ${quantity * fill_price:.2f}"
+                f"Cost: ${cost:.2f} (paper stake ${fixed_stake:.2f})"
             )
 
             return {
@@ -148,10 +122,10 @@ class PaperExecutor:
                 "side": side,
                 "quantity": quantity,
                 "entry_price": fill_price,
-                "entry_cost_usd": quantity * fill_price,
+                "entry_cost_usd": cost,
                 "fill_timestamp": now.isoformat(),
                 "source_price": source_price,
-                "slippage": (fill_price - source_price) * 100,  # in cents
+                "slippage": 0.0,
             }
 
         except Exception as e:
