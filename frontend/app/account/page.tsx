@@ -162,15 +162,7 @@ export default function AccountPage() {
         />
         <Stat
           label="Balance"
-          value={
-            balance?.connected
-              ? money(
-                  balance.available_funds != null && portfolio?.total_value_open != null
-                    ? balance.available_funds + portfolio.total_value_open
-                    : balance.balance
-                )
-              : "—"
-          }
+          value={balance?.connected ? money(balance.balance) : "—"}
           hint={
             balance?.connected && balance.available_funds != null
               ? `${money(balance.available_funds)} cash`

@@ -14,16 +14,21 @@ def _unrealized(position: Position) -> float:
 
 
 def _open_positions_payload(db: Session) -> dict:
-    titles = refresh_open_marks(db)
+    marks = refresh_open_marks(db)
     positions = db.query(Position).filter_by(status="OPEN").all()
-    return {
-        "count": len(positions),
-        "positions": [
+    rows = []
+    for p in positions:
+        mark = marks.get(p.id) or {}
+        title = mark.get("title")
+        pnl = mark.get("pnl")
+        if pnl is None:
+            pnl = _unrealized(p)
+        rows.append(
             {
                 "id": p.id,
                 "trader_wallet": p.source_trader_wallet,
-                "market": p.us_market_id,
-                "title": titles.get(p.id),
+                "market": title or p.us_market_id,
+                "title": title,
                 "outcome": p.outcome,
                 "side": p.side,
                 "quantity": p.quantity_held,
@@ -31,12 +36,11 @@ def _open_positions_payload(db: Session) -> dict:
                 "entry_cost": p.entry_cost_usd,
                 "current_price": p.current_price,
                 "current_value": p.current_value_usd,
-                "unrealized_pnl": _unrealized(p),
+                "unrealized_pnl": pnl,
                 "opened_at": p.opened_at.isoformat() if p.opened_at else None,
             }
-            for p in positions
-        ],
-    }
+        )
+    return {"count": len(rows), "positions": rows}
 
 
 @router.get("/")
@@ -167,13 +171,16 @@ async def close_position(position_id: str, current_price: float | None = None, d
 @router.get("/summary/portfolio")
 async def portfolio_summary(db: Session = Depends(get_db)):
     """Get overall portfolio summary."""
-    refresh_open_marks(db)
+    marks = refresh_open_marks(db)
     open_positions = db.query(Position).filter_by(status="OPEN").all()
     closed_positions = db.query(Position).filter_by(status="CLOSED").all()
 
     total_cost = sum(p.entry_cost_usd or 0 for p in open_positions)
     total_value = sum(p.current_value_usd or 0 for p in open_positions)
-    unrealized_pnl = total_value - total_cost
+    unrealized_pnl = 0.0
+    for p in open_positions:
+        pnl = (marks.get(p.id) or {}).get("pnl")
+        unrealized_pnl += _unrealized(p) if pnl is None else pnl
 
     realized_pnl = sum(p.pnl_usd or 0 for p in closed_positions)
 

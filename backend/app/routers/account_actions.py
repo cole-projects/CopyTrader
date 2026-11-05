@@ -152,10 +152,15 @@ async def get_balance(db: Session = Depends(get_db)):
         return base
 
     current, buying_power, currency = _usd_balance(payload)
+    from app.services.position_marks import portfolio_value
+
+    shown = portfolio_value(buying_power)
+    if shown is None:
+        shown = current
     base.update(
         {
             "connected": True,
-            "balance": current,
+            "balance": shown,
             "available_funds": buying_power,
             "currency": currency,
         }

@@ -61,15 +61,21 @@ def display_title(meta: dict | None, fallback: str = "") -> str:
     return title or fallback
 
 
-def mark_from_portfolio(entry: dict, quantity: float) -> tuple[float, float] | None:
+def mark_from_portfolio(
+    entry: dict,
+    quantity: float,
+    entry_cost: float | None = None,
+) -> tuple[float, float, float] | None:
     cash = _amount(entry.get("cashValue"))
+    us_cost = _amount(entry.get("cost"))
     us_qty = abs(_amount(entry.get("netPositionDecimal")) or 0)
     local_qty = abs(quantity or 0)
     if cash is None or local_qty <= 0:
         return None
     share = local_qty / us_qty if us_qty else 1.0
     value = cash * share
-    return round(value / local_qty, 4), value
+    cost = us_cost * share if us_cost is not None else (entry_cost or 0)
+    return round(value / local_qty, 4), value, value - cost
 
 
 def _us_client():
@@ -163,13 +169,26 @@ def load_markets(slugs: list[str]) -> dict[str, dict]:
     return found
 
 
+def portfolio_value(cash: float | None, us_positions: dict[str, dict] | None = None) -> float | None:
+    """Cash plus live position value, the number Polymarket labels Portfolio."""
+    if cash is None:
+        return None
+    rows = us_positions if us_positions is not None else load_us_positions()
+    marked = 0.0
+    for entry in rows.values():
+        value = _amount(entry.get("cashValue"))
+        if value is not None:
+            marked += value
+    return cash + marked
+
+
 def refresh_open_marks(
     db: Session,
     us_positions: dict[str, dict] | None = None,
     markets: dict[str, dict] | None = None,
     client=None,
-) -> dict[str, str]:
-    """Write live marks onto open positions. Returns id -> title."""
+) -> dict[str, dict]:
+    """Write live marks onto open positions. Returns id -> title and P&L."""
     positions = db.query(Position).filter_by(status="OPEN").all()
     if not positions:
         return {}
@@ -184,38 +203,47 @@ def refresh_open_marks(
         markets = load_markets(missing)
     markets = markets or {}
 
-    titles: dict[str, str] = {}
+    details: dict[str, dict] = {}
     changed = False
     for position in positions:
         slug = position.us_market_id
         entry = us_positions.get(slug)
+        title = None
+        pnl = None
         if entry:
             title = display_title(entry.get("marketMetadata"), slug or "")
-            if title:
-                titles[position.id] = title
-            marked = mark_from_portfolio(entry, position.quantity_held or 0)
+            marked = mark_from_portfolio(
+                entry,
+                position.quantity_held or 0,
+                position.entry_cost_usd,
+            )
             if marked:
-                price, value = marked
+                price, value, pnl = marked
                 position.current_price = price
                 position.current_value_usd = value
                 changed = True
-                continue
-        market = markets.get(slug)
-        if not market:
-            continue
-        title = (market.get("question") or market.get("title") or "").strip()
-        if title:
-            titles[position.id] = title
-        price = outcome_mark(
-            position.outcome,
-            _amount(market.get("bestBidQuote")),
-            _amount(market.get("bestAskQuote")),
-        )
-        if price is None:
-            continue
-        position.current_price = price
-        position.current_value_usd = (position.quantity_held or 0) * price
-        changed = True
+        if pnl is None:
+            market = markets.get(slug)
+            if market:
+                title = title or (
+                    market.get("question") or market.get("title") or ""
+                ).strip()
+                price = outcome_mark(
+                    position.outcome,
+                    _amount(market.get("bestBidQuote")),
+                    _amount(market.get("bestAskQuote")),
+                )
+                if price is not None:
+                    position.current_price = price
+                    position.current_value_usd = (
+                        position.quantity_held or 0
+                    ) * price
+                    pnl = (position.current_value_usd or 0) - (
+                        position.entry_cost_usd or 0
+                    )
+                    changed = True
+        if title or pnl is not None:
+            details[position.id] = {"title": title, "pnl": pnl}
     if changed:
         db.commit()
-    return titles
+    return details

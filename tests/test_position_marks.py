@@ -15,6 +15,7 @@ from app.services.position_marks import (
     display_title,
     mark_from_portfolio,
     outcome_mark,
+    portfolio_value,
     refresh_open_marks,
 )
 
@@ -56,20 +57,43 @@ class PositionMarkTests(unittest.TestCase):
         self.assertAlmostEqual(outcome_mark("No", 0.20, 0.28), 0.76)
 
     def test_portfolio_cash_value_is_current_value(self):
-        price, value = mark_from_portfolio(
-            {"cashValue": money(8.1028), "netPositionDecimal": "8.6200"},
+        price, value, pnl = mark_from_portfolio(
+            {
+                "cashValue": money(8.5338),
+                "cost": money(4.977),
+                "netPositionDecimal": "8.6200",
+            },
             8.62,
+            entry_cost=4.8272,
         )
-        self.assertAlmostEqual(price, 0.9400)
-        self.assertAlmostEqual(value, 8.1028)
+        self.assertAlmostEqual(price, 0.99)
+        self.assertAlmostEqual(value, 8.5338)
+        self.assertAlmostEqual(pnl, 8.5338 - 4.977)
 
     def test_negative_net_still_uses_cash_value(self):
-        price, value = mark_from_portfolio(
-            {"cashValue": money(5.18), "netPositionDecimal": "-9.2500"},
+        price, value, pnl = mark_from_portfolio(
+            {
+                "cashValue": money(5.18),
+                "cost": money(4.785),
+                "netPositionDecimal": "-9.2500",
+            },
             9.25,
         )
         self.assertAlmostEqual(price, 0.56)
         self.assertAlmostEqual(value, 5.18)
+        self.assertAlmostEqual(pnl, 5.18 - 4.785)
+
+    def test_portfolio_value_is_cash_plus_marks(self):
+        self.assertAlmostEqual(
+            portfolio_value(
+                50.53,
+                {
+                    "a": {"cashValue": money(8.44)},
+                    "b": {"cashValue": money(9.69)},
+                },
+            ),
+            68.66,
+        )
 
     def test_title_uses_event_and_outcome(self):
         self.assertEqual(
@@ -86,11 +110,12 @@ class PositionMarkTests(unittest.TestCase):
             qty=8.62,
             entry=0.56,
         )
-        titles = refresh_open_marks(
+        marks = refresh_open_marks(
             self.db,
             us_positions={
                 "aec-nba-atl-was-2026-11-04": {
-                    "cashValue": money(8.1028),
+                    "cashValue": money(8.5338),
+                    "cost": money(4.977),
                     "netPositionDecimal": "8.6200",
                     "marketMetadata": {
                         "title": "ATL Hawks vs. WAS Wizards",
@@ -101,9 +126,13 @@ class PositionMarkTests(unittest.TestCase):
             markets={},
         )
         self.db.refresh(p)
-        self.assertEqual(titles[p.id], "ATL Hawks vs. WAS Wizards · Hawks")
-        self.assertAlmostEqual(p.current_price, 0.94)
-        self.assertAlmostEqual(p.current_value_usd, 8.1028)
+        self.assertEqual(
+            marks[p.id]["title"],
+            "ATL Hawks vs. WAS Wizards · Hawks",
+        )
+        self.assertAlmostEqual(p.current_price, 0.99)
+        self.assertAlmostEqual(p.current_value_usd, 8.5338)
+        self.assertAlmostEqual(marks[p.id]["pnl"], 8.5338 - 4.977)
 
     def test_book_used_when_portfolio_has_no_row(self):
         p = self.add("still", "unknown-market", qty=10, entry=0.40)
