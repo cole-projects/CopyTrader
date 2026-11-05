@@ -5,6 +5,7 @@ const API_BASE =
 export interface Position {
   id: string;
   market: string;
+  title?: string | null;
   outcome: string;
   side: string;
   quantity: number;

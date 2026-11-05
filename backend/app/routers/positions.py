@@ -2,11 +2,19 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.order import Position, Fill
+from app.services.position_marks import refresh_open_marks
 
 router = APIRouter(prefix="/api/positions", tags=["positions"])
 
 
+def _unrealized(position: Position) -> float:
+    if position.current_value_usd is None or position.entry_cost_usd is None:
+        return 0.0
+    return position.current_value_usd - position.entry_cost_usd
+
+
 def _open_positions_payload(db: Session) -> dict:
+    titles = refresh_open_marks(db)
     positions = db.query(Position).filter_by(status="OPEN").all()
     return {
         "count": len(positions),
@@ -15,6 +23,7 @@ def _open_positions_payload(db: Session) -> dict:
                 "id": p.id,
                 "trader_wallet": p.source_trader_wallet,
                 "market": p.us_market_id,
+                "title": titles.get(p.id),
                 "outcome": p.outcome,
                 "side": p.side,
                 "quantity": p.quantity_held,
@@ -22,9 +31,7 @@ def _open_positions_payload(db: Session) -> dict:
                 "entry_cost": p.entry_cost_usd,
                 "current_price": p.current_price,
                 "current_value": p.current_value_usd,
-                "unrealized_pnl": (p.current_value_usd - p.entry_cost_usd)
-                if p.current_value_usd
-                else 0,
+                "unrealized_pnl": _unrealized(p),
                 "opened_at": p.opened_at.isoformat() if p.opened_at else None,
             }
             for p in positions
@@ -160,6 +167,7 @@ async def close_position(position_id: str, current_price: float | None = None, d
 @router.get("/summary/portfolio")
 async def portfolio_summary(db: Session = Depends(get_db)):
     """Get overall portfolio summary."""
+    refresh_open_marks(db)
     open_positions = db.query(Position).filter_by(status="OPEN").all()
     closed_positions = db.query(Position).filter_by(status="CLOSED").all()
 

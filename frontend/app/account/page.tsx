@@ -162,10 +162,18 @@ export default function AccountPage() {
         />
         <Stat
           label="Balance"
-          value={balance?.connected ? money(balance.balance) : "—"}
+          value={
+            balance?.connected
+              ? money(
+                  balance.available_funds != null && portfolio?.total_value_open != null
+                    ? balance.available_funds + portfolio.total_value_open
+                    : balance.balance
+                )
+              : "—"
+          }
           hint={
             balance?.connected && balance.available_funds != null
-              ? `${money(balance.available_funds)} buying power`
+              ? `${money(balance.available_funds)} cash`
               : "Polymarket US cash"
           }
         />
@@ -177,7 +185,7 @@ export default function AccountPage() {
         <Stat
           label="Total P&L"
           value={<span className={pnlClass(portfolio?.total_pnl)}>{money(portfolio?.total_pnl)}</span>}
-          hint={`Realized ${money(portfolio?.realized_pnl)}`}
+          hint={`Unrealized ${money(portfolio?.unrealized_pnl)}`}
         />
         <Stat
           label="Exposure"
@@ -236,7 +244,7 @@ export default function AccountPage() {
         </div>
       </Card>
 
-      <Card title="Open positions">
+      <Card title="Open positions" description="Prices refresh every 5 seconds from Polymarket US.">
         {positions.length === 0 ? (
           <Empty>No open positions.</Empty>
         ) : (
@@ -256,7 +264,7 @@ export default function AccountPage() {
                 {positions.map((pos) => (
                   <tr key={pos.id} className="border-b border-gray-100 last:border-0">
                     <td className="py-3 pr-4">
-                      <p className="font-medium text-gray-900">{pos.market}</p>
+                      <p className="font-medium text-gray-900">{pos.title || pos.market}</p>
                       <p className="text-xs text-gray-500">{pos.outcome}</p>
                     </td>
                     <td className="py-3 pr-4 text-gray-700">{pos.side}</td>

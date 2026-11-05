@@ -44,12 +44,21 @@ class PolymarketUSClient:
             raise PolymarketUSError(detail[:300], response.status_code)
         return response.json()
 
-    def get_positions(self, market_slug: str | None = None) -> dict:
+    def get_positions(
+        self,
+        market_slug: str | None = None,
+        cursor: str | None = None,
+    ) -> dict:
         path = "/v1/portfolio/positions"
+        params = {}
+        if market_slug:
+            params["market"] = market_slug
+        if cursor:
+            params["cursor"] = cursor
         response = httpx.get(
             f"{API_BASE}{path}",
             headers=self._headers("GET", path),
-            params={"market": market_slug} if market_slug else None,
+            params=params or None,
             timeout=20.0,
         )
         if response.status_code != 200:
