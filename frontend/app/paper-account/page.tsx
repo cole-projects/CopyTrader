@@ -200,7 +200,7 @@ export default function PaperTradingPage() {
 
       <WalletBar
         title="Backtest a wallet"
-        description="Replay the last 50 unique closed NBA/NFL moneylines and spreads as if you were copying them: paper stake, paper max exposure, first fill only. Overlapping games you could not have held are skipped. This does not change the monitored wallet or open paper positions."
+        description="Replay the last 50 unique closed NBA/NFL moneylines and spreads with live copy rules: live stake, live max open, first fill, US match, and the 5¢ / 120s wait. Overlapping games you could not have held are skipped. This does not change live or paper positions."
         current={paperWallet || null}
         secondaryLabel="Backtest"
         secondaryBusyLabel="Replaying…"
@@ -222,11 +222,17 @@ export default function PaperTradingPage() {
             return;
           }
           const pnl = result.total_pnl ?? result.realized_pnl;
-          const copiedLine = `Copied ${copied} of ${candidates} at ${money(result.stake_usd)} stake / ${money(result.max_exposure_usd)} max open: ${signedMoney(pnl)} P&L.`;
-          const exposureLine =
-            exposureSkips > 0
-              ? ` ${exposureSkips} skipped because too many were already open.`
-              : "";
+          const timeoutSkips = result.skip_reasons?.price_timeout ?? 0;
+          const matchSkips = result.skip_reasons?.no_market_match ?? 0;
+          const copiedLine = `Copied ${copied} of ${candidates} at live ${money(result.stake_usd)} / ${money(result.max_exposure_usd)} max open, ${result.max_price_difference_cents ?? 5}¢ / ${result.max_signal_age_seconds ?? 120}s: ${signedMoney(pnl)} P&L.`;
+          const extra = [
+            exposureSkips > 0 ? `${exposureSkips} skipped because too many were already open` : "",
+            timeoutSkips > 0 ? `${timeoutSkips} never came back within the price window` : "",
+            matchSkips > 0 ? `${matchSkips} had no identical US market` : "",
+          ]
+            .filter(Boolean)
+            .join(". ");
+          const exposureLine = extra ? ` ${extra}.` : "";
           if (candidates < 50) {
             setSuccess(null);
             setWarning(`Only ${candidates} unique closed NBA/NFL trades in this wallet's history (target 50). ${copiedLine}${exposureLine}`);
@@ -241,7 +247,7 @@ export default function PaperTradingPage() {
       {backtest && (
         <Card
           title="Last backtest"
-          description={`Last ${backtest.candidates ?? backtest.scan?.closed_unique ?? 50} unique closed NBA/NFL trades, copied with your paper stake and max exposure so overlapping games you could not have held are skipped.`}
+          description={`Last ${backtest.candidates ?? backtest.scan?.closed_unique ?? 50} unique closed NBA/NFL trades, replayed with live stake, max open, US match, and the price window.`}
           action={
             <Button variant="ghost" onClick={() => void handleResetBacktest()}>
               Reset backtest
@@ -273,7 +279,16 @@ export default function PaperTradingPage() {
             </div>
           </div>
           <p className="mb-3 text-sm text-gray-500">
-            {backtest.copied} copied of {backtest.candidates ?? backtest.unique_trades ?? backtest.copied} unique closed trades at {money(backtest.stake_usd)} / {money(backtest.max_exposure_usd)} max open
+            {backtest.copied} copied of {backtest.candidates ?? backtest.unique_trades ?? backtest.copied} unique closed trades at live {money(backtest.stake_usd)} / {money(backtest.max_exposure_usd)} max open
+            {backtest.max_price_difference_cents != null
+              ? ` · ${backtest.max_price_difference_cents}¢ / ${backtest.max_signal_age_seconds ?? 120}s`
+              : ""}
+            {backtest.skip_reasons?.price_timeout
+              ? ` · ${backtest.skip_reasons.price_timeout} price timeouts`
+              : ""}
+            {backtest.skip_reasons?.no_market_match
+              ? ` · ${backtest.skip_reasons.no_market_match} no US match`
+              : ""}
           </p>
           <div className="max-h-[36rem] overflow-auto">
             <table className="w-full text-sm">

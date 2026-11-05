@@ -221,6 +221,9 @@ export interface PaperBacktestResult {
   total_pnl?: number;
   stake_usd: number;
   max_exposure_usd?: number;
+  max_price_difference_cents?: number;
+  max_signal_age_seconds?: number;
+  using_live_rules?: boolean;
   sports_only?: boolean;
   scan?: {
     pages?: number;

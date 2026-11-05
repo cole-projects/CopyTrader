@@ -183,12 +183,31 @@ class PaperBacktestTests(unittest.TestCase):
         engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(engine)
         self.db = sessionmaker(bind=engine)()
-        self.db.add(StrategySettings(id="singleton", paper_fixed_stake_usd=5.0, paper_max_open_exposure_usd=50.0))
+        self.db.add(
+            StrategySettings(
+                id="singleton",
+                fixed_stake_usd=5.0,
+                max_open_exposure_usd=50.0,
+                max_price_difference_cents=5.0,
+                max_signal_age_seconds=120,
+                paper_fixed_stake_usd=5.0,
+                paper_max_open_exposure_usd=50.0,
+            )
+        )
         self.db.add(PaperAccount(id="singleton", initial_balance=10000, current_balance=10000))
         self.db.commit()
         self.wallet = "0x1234567890abcdef1234567890abcdef12345678"
+        self.match_patch = patch("app.services.paper_backtest.us_market_exists", return_value=True)
+        self.px_patch = patch(
+            "app.services.paper_backtest.fill_price_in_window",
+            side_effect=lambda event, *args, **kwargs: event["price"],
+        )
+        self.match_patch.start()
+        self.px_patch.start()
 
     def tearDown(self):
+        self.match_patch.stop()
+        self.px_patch.stop()
         self.db.close()
 
     def test_clear_paper_source_removes_wallet(self):
@@ -416,6 +435,8 @@ class PaperBacktestTests(unittest.TestCase):
 
     def test_exposure_skips_overlapping_opens(self):
         settings = self.db.query(StrategySettings).one()
+        settings.fixed_stake_usd = 5.0
+        settings.max_open_exposure_usd = 10.0
         settings.paper_fixed_stake_usd = 5.0
         settings.paper_max_open_exposure_usd = 10.0
         self.db.commit()
@@ -436,6 +457,8 @@ class PaperBacktestTests(unittest.TestCase):
 
     def test_exposure_allows_sequential_trades(self):
         settings = self.db.query(StrategySettings).one()
+        settings.fixed_stake_usd = 5.0
+        settings.max_open_exposure_usd = 10.0
         settings.paper_fixed_stake_usd = 5.0
         settings.paper_max_open_exposure_usd = 10.0
         self.db.commit()
@@ -453,6 +476,79 @@ class PaperBacktestTests(unittest.TestCase):
         self.assertEqual(result["copied"], 8)
         self.assertEqual(result["closed"], 8)
         self.assertNotIn("max_exposure", result["skip_reasons"] or {})
+
+    def test_backtest_skips_when_us_market_missing(self):
+        self.match_patch.stop()
+        with patch("app.services.paper_backtest.us_market_exists", return_value=False):
+            trades = list(self._closed_game(0, datetime(2026, 10, 1, 0, 0, 0), datetime(2026, 10, 1, 2, 0, 0)))
+            with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
+                result = run_paper_backtest(self.db, self.wallet)
+        self.assertEqual(result["copied"], 0)
+        self.assertEqual(result["skip_reasons"].get("no_market_match"), 1)
+        self.match_patch.start()
+
+    def test_backtest_skips_price_timeout(self):
+        self.px_patch.stop()
+        with patch("app.services.paper_backtest.fill_price_in_window", return_value=None):
+            trades = list(self._closed_game(0, datetime(2026, 10, 1, 0, 0, 0), datetime(2026, 10, 1, 2, 0, 0)))
+            with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
+                result = run_paper_backtest(self.db, self.wallet)
+        self.assertEqual(result["copied"], 0)
+        self.assertEqual(result["skip_reasons"].get("price_timeout"), 1)
+        self.px_patch.start()
+
+    def test_backtest_uses_live_stake_not_paper(self):
+        settings = self.db.query(StrategySettings).one()
+        settings.fixed_stake_usd = 7.0
+        settings.max_open_exposure_usd = 50.0
+        settings.paper_fixed_stake_usd = 99.0
+        self.db.commit()
+        trades = list(self._closed_game(0, datetime(2026, 10, 1, 0, 0, 0), datetime(2026, 10, 1, 2, 0, 0)))
+        with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
+            result = run_paper_backtest(self.db, self.wallet)
+        self.assertEqual(result["stake_usd"], 7.0)
+        self.assertTrue(result["using_live_rules"])
+        self.assertAlmostEqual(result["trade_log"][0]["spent"], 7.0)
+
+
+class FillWindowTests(unittest.TestCase):
+    def event(self, price=0.54, hour=0):
+        return {
+            "international_market_id": "0xabc",
+            "outcome": "Hawks",
+            "price": price,
+            "source_timestamp": datetime(2026, 11, 4, 20, hour, 0),
+        }
+
+    def test_takes_open_print_within_five_cents(self):
+        from app.services.paper_backtest import fill_price_in_window
+
+        start = int(datetime(2026, 11, 4, 20, 0, 0, tzinfo=__import__("datetime").timezone.utc).timestamp())
+        history = [{"t": start - 5, "p": 0.56}, {"t": start + 10, "p": 0.70}]
+        with patch("app.services.paper_backtest._token_for_outcome", return_value="tok"), patch(
+            "app.services.paper_backtest._price_history", return_value=history
+        ):
+            self.assertAlmostEqual(fill_price_in_window(self.event(), 5, 120), 0.56)
+
+    def test_waits_then_fills_when_price_comes_back(self):
+        from app.services.paper_backtest import fill_price_in_window
+
+        start = int(datetime(2026, 11, 4, 20, 0, 0, tzinfo=__import__("datetime").timezone.utc).timestamp())
+        history = [{"t": start, "p": 0.70}, {"t": start + 40, "p": 0.57}]
+        with patch("app.services.paper_backtest._token_for_outcome", return_value="tok"), patch(
+            "app.services.paper_backtest._price_history", return_value=history
+        ):
+            self.assertAlmostEqual(fill_price_in_window(self.event(), 5, 120), 0.57)
+
+    def test_timeouts_if_never_within_five_cents(self):
+        from app.services.paper_backtest import fill_price_in_window
+
+        start = int(datetime(2026, 11, 4, 20, 0, 0, tzinfo=__import__("datetime").timezone.utc).timestamp())
+        history = [{"t": start, "p": 0.80}, {"t": start + 90, "p": 0.75}]
+        with patch("app.services.paper_backtest._token_for_outcome", return_value="tok"), patch(
+            "app.services.paper_backtest._price_history", return_value=history
+        ):
+            self.assertIsNone(fill_price_in_window(self.event(), 5, 120))
 
 
 class FetchClosedUniqueTests(unittest.TestCase):

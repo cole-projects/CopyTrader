@@ -1,14 +1,29 @@
-"""Replay a public wallet's closed sports trades at paper size, without touching monitoring."""
+"""Replay a public wallet's closed sports trades with the same rules as live copy."""
 
+from __future__ import annotations
+
+import logging
+import re
+import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 
+import httpx
 from sqlalchemy.orm import Session
 
 from app.models.paper_trading import PaperAccount
 from app.models.settings import StrategySettings
+from app.services.paper_marks import fetch_clob_market
+from app.services.price_window import price_too_expensive
 from app.services.wallet_activity import fetch_wallet_trades, last_fetch_stats, normalize_wallet
 from app.timefmt import iso_utc
+
+logger = logging.getLogger(__name__)
+_WORKER = Path(__file__).resolve().parents[3] / "worker"
+_CLOB = "https://clob.polymarket.com"
+_HTTP = {"User-Agent": "CopyTrader/backtest"}
+_MATCHER = None
 
 
 def _account(db: Session) -> PaperAccount:
@@ -57,6 +72,150 @@ class _Lot:
     closed_at: datetime | None = None
 
 
+def _unix(stamp: datetime | None) -> int | None:
+    if stamp is None:
+        return None
+    if stamp.tzinfo is not None:
+        stamp = stamp.astimezone(timezone.utc).replace(tzinfo=None)
+    return int(stamp.replace(tzinfo=timezone.utc).timestamp())
+
+
+def _sports_matcher():
+    global _MATCHER
+    if str(_WORKER) not in sys.path:
+        sys.path.insert(0, str(_WORKER))
+    from sports import SportsMatcher
+
+    if _MATCHER is None:
+        _MATCHER = SportsMatcher(httpx.Client(timeout=10.0, headers=_HTTP))
+    return _MATCHER
+
+
+def _intl_from_event(event: dict) -> dict | None:
+    slug = event.get("slug") or ""
+    cid = event.get("international_market_id") or ""
+    if not slug or not cid:
+        return None
+    clob = fetch_clob_market(cid) or {}
+    tokens = clob.get("tokens") if isinstance(clob, dict) else None
+    outcomes = [row.get("outcome") for row in tokens or [] if isinstance(row, dict) and row.get("outcome")]
+    if not outcomes:
+        if event.get("outcome"):
+            outcomes = [event.get("outcome")]
+        else:
+            return None
+    kind = "spreads" if "spread" in slug.casefold() else "moneyline"
+    question = (clob.get("question") if isinstance(clob, dict) else None) or event.get("title") or ""
+    line = None
+    if kind == "spreads":
+        found = re.search(r"\(([+-]?\d+(?:\.\d+)?)\)", question)
+        if not found:
+            return None
+        line = float(found.group(1))
+    return {
+        "slug": slug,
+        "conditionId": cid,
+        "outcomes": outcomes,
+        "sportsMarketType": kind,
+        "line": line,
+        "gameStartTime": clob.get("game_start_time") if isinstance(clob, dict) else None,
+        "question": question,
+    }
+
+
+def us_market_exists(event: dict) -> bool:
+    """True when live copy would find an identical US NBA/NFL contract, including settled games."""
+    intl = _intl_from_event(event)
+    if not intl:
+        return False
+    matcher = _sports_matcher()
+    matcher._intl[intl["slug"]] = intl
+    try:
+        found = matcher.match(
+            event.get("international_market_id") or "",
+            intl["slug"],
+            event.get("outcome") or "",
+        )
+    except Exception:
+        logger.warning("Backtest US match failed", exc_info=True)
+        return False
+    return found is not None
+
+
+def _token_for_outcome(condition_id: str, outcome: str) -> str | None:
+    market = fetch_clob_market(condition_id)
+    if not isinstance(market, dict):
+        return None
+    wanted = (outcome or "").strip().casefold()
+    for token in market.get("tokens") or []:
+        if not isinstance(token, dict):
+            continue
+        if (token.get("outcome") or "").strip().casefold() == wanted:
+            return token.get("token_id")
+    return None
+
+
+def _price_history(token_id: str, start: int, end: int) -> list[dict]:
+    try:
+        response = httpx.get(
+            f"{_CLOB}/prices-history",
+            params={"market": token_id, "startTs": start, "endTs": end, "fidelity": 1},
+            headers=_HTTP,
+            timeout=15.0,
+        )
+    except httpx.HTTPError:
+        return []
+    if response.status_code != 200:
+        return []
+    payload = response.json()
+    rows = payload.get("history") if isinstance(payload, dict) else None
+    return [row for row in rows or [] if isinstance(row, dict)]
+
+
+def fill_price_in_window(event: dict, max_cents: float, max_age: int) -> float | None:
+    """First executable print within max_age of his buy that is within max_cents. None = timeout."""
+    try:
+        source = float(event.get("price") or 0)
+    except (TypeError, ValueError):
+        return None
+    if source <= 0:
+        return None
+    start = _unix(event.get("source_timestamp"))
+    if start is None:
+        return source
+    token = _token_for_outcome(event.get("international_market_id") or "", event.get("outcome") or "")
+    if not token:
+        return source
+    history = _price_history(token, start - 30, start + int(max_age))
+    if not history:
+        return source
+    at_open = None
+    for point in history:
+        try:
+            when = int(point.get("t"))
+            price = float(point.get("p"))
+        except (TypeError, ValueError):
+            continue
+        if when <= start:
+            at_open = price
+        elif at_open is not None:
+            break
+    if at_open is not None and not price_too_expensive("BUY", source, at_open, max_cents):
+        return at_open
+    deadline = start + int(max_age)
+    for point in history:
+        try:
+            when = int(point.get("t"))
+            price = float(point.get("p"))
+        except (TypeError, ValueError):
+            continue
+        if when < start or when > deadline:
+            continue
+        if not price_too_expensive("BUY", source, price, max_cents):
+            return price
+    return None
+
+
 def _closed_row(lot: _Lot) -> dict:
     return {
         "title": lot.title,
@@ -81,8 +240,8 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
         raise ValueError("Enter a public wallet address that starts with 0x.")
 
     strategy = db.query(StrategySettings).filter_by(id="singleton").first()
-    stake, max_exposure, _, _ = (
-        strategy.copy_limits(live=False) if strategy else (5.0, 50.0, 5.0, 180)
+    stake, max_exposure, max_cents, max_age = (
+        strategy.copy_limits(live=True) if strategy else (5.0, 50.0, 5.0, 120)
     )
     account = db.query(PaperAccount).filter_by(id="singleton").first()
     cash = (account.initial_balance if account else None) or 10000.0
@@ -154,17 +313,26 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
             skip("insufficient_paper_cash")
             unopened.add(key)
             continue
+        if not us_market_exists(event):
+            skip("no_market_match")
+            unopened.add(key)
+            continue
+        fill_price = fill_price_in_window(event, max_cents, max_age)
+        if fill_price is None:
+            skip("price_timeout")
+            unopened.add(key)
+            continue
 
-        quantity = stake / event["price"]
-        cost = quantity * event["price"]
+        quantity = stake / fill_price
+        cost = quantity * fill_price
         by_market[key] = _Lot(
             title=event["title"],
             outcome=event["outcome"] or "Yes",
             quantity=quantity,
-            entry_price=event["price"],
+            entry_price=fill_price,
             entry_cost=cost,
             opened_at=event["source_timestamp"],
-            current_price=event["price"],
+            current_price=fill_price,
             current_value=cost,
         )
         cash -= cost
@@ -196,6 +364,9 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
         "total_pnl": realized,
         "stake_usd": stake,
         "max_exposure_usd": max_exposure,
+        "max_price_difference_cents": max_cents,
+        "max_signal_age_seconds": max_age,
+        "using_live_rules": True,
         "sports_only": sports_only,
         "scan": scan,
         "empty_reason": (
