@@ -128,12 +128,8 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
         if key in by_market:
             skip("already_open")
             continue
-        if open_cost + stake > max_exposure + 1e-9:
-            skip("max_exposure")
-            continue
-        if cash < stake:
-            skip("insufficient_paper_cash")
-            continue
+        # Backtest always replays the fetched unique closed set at paper stake.
+        # Exposure/cash caps apply to monitoring, not to how many past trades we show.
 
         quantity = stake / event["price"]
         cost = quantity * event["price"]

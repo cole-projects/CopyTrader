@@ -200,7 +200,7 @@ export default function PaperTradingPage() {
 
       <WalletBar
         title="Backtest a wallet"
-        description="Replay unique closed NBA/NFL moneylines and spreads at your paper stake, including games held to 0/1. This does not change the monitored wallet or open paper positions."
+        description="Replay the last 50 unique closed NBA/NFL moneylines and spreads at your paper stake, including games held to 0/1. This does not change the monitored wallet or open paper positions."
         current={paperWallet || null}
         secondaryLabel="Backtest"
         secondaryBusyLabel="Replaying…"
@@ -219,10 +219,17 @@ export default function PaperTradingPage() {
             );
             return;
           }
-          setWarning(null);
           const pnl = result.total_pnl ?? result.realized_pnl;
+          if (unique < 50) {
+            setSuccess(null);
+            setWarning(
+              `Only ${unique} unique closed NBA/NFL trades in this wallet's history (target 50) at ${money(result.stake_usd)} stake: ${signedMoney(pnl)} P&L.`
+            );
+            return;
+          }
+          setWarning(null);
           setSuccess(
-            `Last ${unique} unique closed NBA/NFL trades at ${money(result.stake_usd)} stake: ${signedMoney(pnl)} P&L.`
+            `Last 50 unique closed NBA/NFL trades at ${money(result.stake_usd)} stake: ${signedMoney(pnl)} P&L.`
           );
         }}
         onReset={handleResetBacktest}
@@ -231,7 +238,7 @@ export default function PaperTradingPage() {
       {backtest && (
         <Card
           title="Last backtest"
-          description={`Last ${backtest.unique_trades ?? backtest.trade_log?.length ?? backtest.copied} unique closed NBA/NFL trades at your ${money(backtest.stake_usd)} stake. Games he held to settlement count as closed at 0 or 1. Still-open games are left out.`}
+          description={`Last ${backtest.unique_trades ?? backtest.trade_log?.length ?? backtest.copied} unique closed NBA/NFL trades at your ${money(backtest.stake_usd)} stake. Always targets 50; still-open games are skipped and older closed games are pulled in.`}
           action={
             <Button variant="ghost" onClick={() => void handleResetBacktest()}>
               Reset backtest

@@ -272,7 +272,8 @@ def fetch_wallet_trades(wallet: str, limit: int = 50, sports_only: bool = True) 
     sports = 0
     pages = 0
     cursor = None
-    for _ in range(80):
+    has_more = True
+    for _ in range(150):
         params = {"user": wallet, "limit": 500}
         if cursor:
             params["cursor"] = cursor
@@ -298,13 +299,15 @@ def fetch_wallet_trades(wallet: str, limit: int = 50, sports_only: bool = True) 
             if sports_only and not copyable:
                 continue
             newest.append(event)
-        if len(unique_buy_keys(newest)) >= unique_limit or not pagination.get("has_more"):
+        has_more = bool(pagination.get("has_more") and pagination.get("next_cursor"))
+        if sports_only:
+            newest = settle_resolved_opens(newest)
+        closed_count = len(closed_unique_keys(newest))
+        if closed_count >= unique_limit or not has_more:
             break
         cursor = pagination.get("next_cursor")
         if not cursor:
             break
-    if sports_only:
-        newest = settle_resolved_opens(newest)
     selected = select_closed_unique_events(newest, unique_limit)
     last_fetch_stats.clear()
     last_fetch_stats.update(

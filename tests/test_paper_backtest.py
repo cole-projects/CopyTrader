@@ -15,8 +15,10 @@ from app.models.paper_trading import PaperAccount
 from app.models.settings import StrategySettings
 from app.services.paper_backtest import clear_paper_source, run_paper_backtest, set_paper_source
 from app.services.wallet_activity import (
+    fetch_wallet_trades,
     is_copyable_sports_trade,
     is_sports_trade,
+    last_fetch_stats,
     normalize_wallet,
     parse_trade_activity,
     select_closed_unique_events,
@@ -388,6 +390,106 @@ class PaperBacktestTests(unittest.TestCase):
         self.assertAlmostEqual(result["realized_pnl"], -5.0)
         self.assertAlmostEqual(result["trade_log"][0]["pnl"], -5.0)
         self.assertAlmostEqual(result["trade_log"][0]["exit_price"], 0.0)
+
+    def test_backtest_does_not_drop_closed_trades_for_exposure(self):
+        settings = self.db.query(StrategySettings).one()
+        settings.paper_fixed_stake_usd = 5.0
+        settings.paper_max_open_exposure_usd = 10.0
+        self.db.commit()
+        trades = []
+        for i in range(8):
+            cid = f"0x{i:040x}"
+            trades.append(
+                {
+                    "source_trader_wallet": self.wallet,
+                    "international_market_id": cid,
+                    "outcome": "Yes",
+                    "side": "BUY",
+                    "quantity": 10,
+                    "price": 0.5,
+                    "source_timestamp": datetime(2026, 10, 1, i, 0, 0),
+                    "transaction_hash": f"b{i}",
+                    "slug": f"nba-game-{i}",
+                    "title": f"Game {i}",
+                }
+            )
+            trades.append(
+                {
+                    "source_trader_wallet": self.wallet,
+                    "international_market_id": cid,
+                    "outcome": "Yes",
+                    "side": "SELL",
+                    "quantity": 10,
+                    "price": 1.0,
+                    "source_timestamp": datetime(2026, 10, 2, i, 0, 0),
+                    "transaction_hash": f"s{i}",
+                    "slug": f"nba-game-{i}",
+                    "title": f"Game {i}",
+                }
+            )
+        with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
+            result = run_paper_backtest(self.db, self.wallet)
+        self.assertEqual(result["unique_trades"], 8)
+        self.assertEqual(result["closed"], 8)
+        self.assertNotIn("max_exposure", result["skip_reasons"] or {})
+
+
+class FetchClosedUniqueTests(unittest.TestCase):
+    def _trade(self, n, side, ts, closed_game=True):
+        cid = f"0x{n:040x}"
+        return {
+            "type": "TRADE",
+            "side": side,
+            "size": 10,
+            "price": 0.4 if side == "BUY" else (1.0 if closed_game else 0.5),
+            "timestamp": ts,
+            "title": f"Game {n}",
+            "outcome": "Hawks",
+            "condition_id": cid,
+            "slug": f"nba-atl-was-2026-11-{n:02d}",
+            "transaction_hash": f"{cid}-{side}",
+        }
+
+    def test_fetch_keeps_paging_until_fifty_closed(self):
+        open_page = {
+            "data": [self._trade(i, "BUY", 1_700_000_000 + i) for i in range(40)],
+            "pagination": {"has_more": True, "next_cursor": "page2"},
+        }
+        closed_page = {
+            "data": [],
+            "pagination": {"has_more": False, "next_cursor": None},
+        }
+        for i in range(40, 90):
+            closed_page["data"].append(self._trade(i, "BUY", 1_700_000_100 + i))
+            closed_page["data"].append(self._trade(i, "SELL", 1_700_000_200 + i))
+
+        pages = [open_page, closed_page]
+
+        def fake_get(url, params=None, headers=None, timeout=None):
+            class Resp:
+                def raise_for_status(self):
+                    return None
+
+                def json(self):
+                    if params and params.get("cursor") == "page2":
+                        return pages[1]
+                    return pages[0]
+
+            return Resp()
+
+        quotes = {
+            f"0x{i:040x}": {"hawks": {"price": 0.5, "closed": False, "outcome": "Hawks"}}
+            for i in range(40)
+        }
+        with patch("httpx.get", side_effect=fake_get), patch(
+            "app.services.paper_marks.fetch_quotes", return_value=quotes
+        ):
+            selected = fetch_wallet_trades(
+                "0x1234567890abcdef1234567890abcdef12345678", limit=50
+            )
+        unique = len({(row["international_market_id"], row["outcome"]) for row in selected if row["side"] == "BUY"})
+        self.assertEqual(unique, 50)
+        self.assertGreaterEqual(last_fetch_stats["pages"], 2)
 
 
 if __name__ == "__main__":
