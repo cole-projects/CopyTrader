@@ -23,6 +23,7 @@ import {
 } from "@/lib/api";
 import Link from "next/link";
 import { ClosedPositionsCard } from "../components/closed-positions";
+import { PnlCalendar } from "../components/pnl-calendar";
 import { Banner, Button, Card, Empty, Page, Stat, money, signedMoney, pnlClass } from "../components/ui";
 
 interface Balance {
@@ -319,6 +320,7 @@ export default function AccountPage() {
       </Card>
 
       <ClosedPositionsCard trades={history} />
+      <PnlCalendar trades={history} />
     </Page>
   );
 }
