@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.models.paper_trading import PaperAccount
 from app.models.settings import StrategySettings
+from app.services.kelly import copy_stake, game_key
 from app.services.paper_marks import fetch_clob_market
 from app.services.price_window import price_too_expensive
 from app.services.wallet_activity import fetch_wallet_trades, last_fetch_stats, normalize_wallet
@@ -70,6 +71,7 @@ class _Lot:
     current_value: float = 0.0
     pnl: float = 0.0
     closed_at: datetime | None = None
+    slug: str = ""
 
 
 def _unix(stamp: datetime | None) -> int | None:
@@ -304,12 +306,27 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
         if key in by_market:
             skip("already_open")
             continue
+        stake_now, kelly_skip = copy_stake(strategy, event["price"]) if strategy else (stake, None)
+        if kelly_skip:
+            skip(kelly_skip.lower())
+            unopened.add(key)
+            continue
+        one_game = bool(
+            strategy
+            and (strategy.sizing_mode or "kelly").strip().lower() == "kelly"
+            and (True if strategy.kelly_one_bet_per_game is None else strategy.kelly_one_bet_per_game)
+        )
+        this_game = game_key(event.get("slug"))
+        if one_game and this_game and any(game_key(lot.slug) == this_game for lot in by_market.values()):
+            skip("kelly_same_game")
+            unopened.add(key)
+            continue
         # Same rule as paper/live copy: skip if this stake would exceed max open exposure.
-        if open_cost + stake > max_exposure + 1e-9:
+        if open_cost + stake_now > max_exposure + 1e-9:
             skip("max_exposure")
             unopened.add(key)
             continue
-        if cash < stake:
+        if cash < stake_now:
             skip("insufficient_paper_cash")
             unopened.add(key)
             continue
@@ -323,7 +340,7 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
             unopened.add(key)
             continue
 
-        quantity = stake / fill_price
+        quantity = stake_now / fill_price
         cost = quantity * fill_price
         by_market[key] = _Lot(
             title=event["title"],
@@ -334,6 +351,7 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
             opened_at=event["source_timestamp"],
             current_price=fill_price,
             current_value=cost,
+            slug=event.get("slug") or "",
         )
         cash -= cost
         open_cost += cost

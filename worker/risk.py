@@ -6,6 +6,7 @@ from app.models.settings import StrategySettings
 from app.models.order import Position
 from app.models.paper_trading import PaperOrder, PaperPosition
 from app.config import read_execution_mode, settings
+from app.services.kelly import copy_stake, same_game_already_open
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +72,28 @@ class RiskEngine:
         self.strategy = self._load_strategy()
         order_side = (side or "BUY").upper()
         live = read_execution_mode().allows_live_orders if for_live is None else bool(for_live)
-        fixed_stake, max_exposure, max_price_diff_cents, max_age = self.strategy.copy_limits(live)
+        fallback_stake, max_exposure, max_price_diff_cents, max_age = self.strategy.copy_limits(live)
+        # π is his fill. The cent window still uses current_us_price only as a copy gate.
+        if live:
+            stake, kelly_skip = copy_stake(
+                self.strategy,
+                source_price,
+                market_id=us_market_id,
+                db=self.db,
+                us_ask=current_us_price,
+                max_price_diff_cents=max_price_diff_cents,
+            )
+            if kelly_skip:
+                return RiskEvaluation(
+                    eligible=False,
+                    reason_code=kelly_skip,
+                    details={
+                        "source_price": source_price,
+                        "message": "No Kelly edge at his fill price",
+                    },
+                )
+        else:
+            stake = fallback_stake
 
         # 1. Check signal age (spec: default 120 seconds)
         age_seconds = (now - source_timestamp).total_seconds()
@@ -111,16 +133,16 @@ class RiskEngine:
         if us_market_min_qty is not None and current_us_price is not None:
             min_cost = us_market_min_qty * current_us_price
 
-            if min_cost > fixed_stake:
+            if min_cost > stake:
                 return RiskEvaluation(
                     eligible=False,
                     reason_code="ORDER_MINIMUM_NOT_MET",
                     details={
-                        "fixed_stake": fixed_stake,
+                        "fixed_stake": stake,
                         "min_qty": us_market_min_qty,
                         "current_price": current_us_price,
                         "min_cost": min_cost,
-                        "message": f"Minimum order ${min_cost:.2f} exceeds stake ${fixed_stake:.2f}",
+                        "message": f"Minimum order ${min_cost:.2f} exceeds stake ${stake:.2f}",
                     },
                 )
 
@@ -128,7 +150,7 @@ class RiskEngine:
         current_exposure = self._calculate_current_exposure(source_trader_wallet, for_live=live)
 
         remaining_capacity = max_exposure - current_exposure
-        if remaining_capacity < fixed_stake:
+        if remaining_capacity < stake:
             return RiskEvaluation(
                 eligible=False,
                 reason_code="EXPOSURE_LIMIT",
@@ -136,7 +158,7 @@ class RiskEngine:
                     "current_exposure": current_exposure,
                     "max_allowed": max_exposure,
                     "remaining_capacity": remaining_capacity,
-                    "required_stake": fixed_stake,
+                    "required_stake": stake,
                     "message": f"Current exposure ${current_exposure:.2f}; can only trade ${remaining_capacity:.2f} more (max ${max_exposure:.2f})",
                 },
             )
@@ -175,6 +197,21 @@ class RiskEngine:
                 },
             )
 
+        if (
+            live
+            and (self.strategy.sizing_mode or "kelly").strip().lower() == "kelly"
+            and (True if self.strategy.kelly_one_bet_per_game is None else bool(self.strategy.kelly_one_bet_per_game))
+            and same_game_already_open(self.db, us_market_id)
+        ):
+            return RiskEvaluation(
+                eligible=False,
+                reason_code="KELLY_SAME_GAME",
+                details={
+                    "us_market_id": us_market_id,
+                    "message": "Kelly treats this game as one bet; a lot is already open",
+                },
+            )
+
         # All checks passed
         return RiskEvaluation(
             eligible=True,
@@ -184,7 +221,7 @@ class RiskEngine:
                 "max_age_allowed": max_age,
                 "source_price": source_price,
                 "current_us_price": current_us_price,
-                "fixed_stake": fixed_stake,
+                "fixed_stake": stake,
                 "current_exposure": current_exposure,
                 "max_exposure": max_exposure,
                 "message": "All risk checks passed; eligible to execute",

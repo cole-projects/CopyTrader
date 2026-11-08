@@ -9,6 +9,7 @@ from app.models.order import OrderRequest, Fill, Position
 from app.models.paper_trading import PaperAccount, PaperOrder, PaperPosition
 from app.models.signal import CopyOpportunity
 from app.models.settings import StrategySettings
+from app.services.kelly import copy_stake
 from pricing import build_live_order, normalize_outcome
 
 logger = logging.getLogger(__name__)
@@ -333,6 +334,7 @@ class LiveExecutor:
         source_event_id: str | None = None,
         tick_size: float = 0.01,
         minimum_qty: float | None = None,
+        current_us_price: float | None = None,
     ) -> dict | None:
         mode = read_execution_mode()
         if not mode.allows_live_orders:
@@ -356,7 +358,18 @@ class LiveExecutor:
         strategy = self.db.query(StrategySettings).filter_by(id="singleton").first()
         if strategy is None:
             strategy = StrategySettings(id="singleton")
-        stake, _, tolerance_cents, _ = strategy.copy_limits(live=True)
+        _, _, tolerance_cents, _ = strategy.copy_limits(live=True)
+        stake, kelly_skip = copy_stake(
+            strategy,
+            source_price,
+            market_id=us_market_id,
+            db=self.db,
+            us_ask=current_us_price,
+            max_price_diff_cents=tolerance_cents,
+        )
+        if kelly_skip or stake <= 0:
+            logger.info("Live order skipped: %s", kelly_skip or "KELLY_NO_EDGE")
+            return None
         order_body = build_live_order(
             market_slug=us_market_id,
             outcome=outcome_key,

@@ -72,6 +72,13 @@ export interface StrategySettings {
   paper_max_open_exposure_usd?: number;
   paper_max_price_difference_cents?: number;
   paper_max_signal_age_seconds?: number;
+  sizing_mode?: string;
+  kelly_fraction?: number;
+  kelly_bankroll_usd?: number;
+  kelly_probability_source?: string;
+  kelly_probability?: number;
+  kelly_edge?: number;
+  kelly_one_bet_per_game?: boolean;
   paper_mode: boolean;
   live_trading_enabled: boolean;
   automation_paused: boolean;

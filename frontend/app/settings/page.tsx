@@ -20,6 +20,56 @@ function shortWallet(wallet: string) {
 }
 
 const WALLET_RE = /^0x[a-fA-F0-9]{40}$/;
+const BREAK_THE_BANK = "0xf0318c32136c2db7fec88b84869aee6a1106c80c";
+const BTB_NBA_WIN_RATE = 42.1;
+const BTB_NFL_WIN_RATE = 53.4;
+const WIN_RATES_KEY = "copytrader.traderSportsWinRates";
+
+type SportsWinRates = { nba: number; nfl: number };
+
+function loadTraderWinRates(): Record<string, SportsWinRates> {
+  try {
+    const raw = window.localStorage.getItem(WIN_RATES_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, SportsWinRates>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function storeTraderWinRates(wallet: string, rates: SportsWinRates) {
+  const all = loadTraderWinRates();
+  all[wallet.toLowerCase()] = rates;
+  window.localStorage.setItem(WIN_RATES_KEY, JSON.stringify(all));
+}
+
+function parseWinRate(raw: string): number | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const value = Number(text);
+  if (!Number.isFinite(value) || value < 0 || value > 100) return null;
+  return value;
+}
+
+function isBreakTheBank(wallet: string): boolean {
+  return wallet.trim().toLowerCase() === BREAK_THE_BANK;
+}
+
+function resolveWallet(raw: string): string {
+  const value = raw.trim();
+  return value || BREAK_THE_BANK;
+}
+
+function ratesForWallet(wallet: string, nbaRaw: string, nflRaw: string): { nba: number; nfl: number } | string {
+  let nba = parseWinRate(nbaRaw);
+  let nfl = parseWinRate(nflRaw);
+  if (isBreakTheBank(wallet)) {
+    if (nba == null) nba = BTB_NBA_WIN_RATE;
+    if (nfl == null) nfl = BTB_NFL_WIN_RATE;
+  }
+  const missing = winRateError(nba, nfl);
+  if (missing) return missing;
+  return { nba: nba as number, nfl: nfl as number };
+}
 
 const inputClass =
   "w-28 rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-900 outline-none focus:border-gray-900";
@@ -35,7 +85,12 @@ export default function SettingsPage() {
   const [success, setSuccess] = useState<string | null>(null);
   const [traders, setTraders] = useState<TrackedTrader[]>([]);
   const [liveWallet, setLiveWallet] = useState("");
+  const [liveNbaWinRate, setLiveNbaWinRate] = useState(String(BTB_NBA_WIN_RATE));
+  const [liveNflWinRate, setLiveNflWinRate] = useState(String(BTB_NFL_WIN_RATE));
   const [paperWallet, setPaperWallet] = useState("");
+  const [paperNbaWinRate, setPaperNbaWinRate] = useState(String(BTB_NBA_WIN_RATE));
+  const [paperNflWinRate, setPaperNflWinRate] = useState(String(BTB_NFL_WIN_RATE));
+  const [traderWinRates, setTraderWinRates] = useState<Record<string, SportsWinRates>>({});
   const [paperSource, setPaperSource] = useState<string | null>(null);
   const [addingTrader, setAddingTrader] = useState(false);
   const [savingPaperWallet, setSavingPaperWallet] = useState(false);
@@ -53,6 +108,7 @@ export default function SettingsPage() {
   useEffect(() => {
     const tab = new URLSearchParams(window.location.search).get("tab");
     if (tab === "paper" || tab === "live") setActiveTab(tab);
+    setTraderWinRates(loadTraderWinRates());
 
     const load = async () => {
       try {
@@ -76,17 +132,26 @@ export default function SettingsPage() {
   }, []);
 
   const handleAddLiveWallet = async () => {
-    const wallet = liveWallet.trim();
+    const wallet = resolveWallet(liveWallet);
     if (!WALLET_RE.test(wallet)) {
       setError("Enter a public wallet address that starts with 0x.");
+      return;
+    }
+    const rates = ratesForWallet(wallet, liveNbaWinRate, liveNflWinRate);
+    if (typeof rates === "string") {
+      setError(rates);
       return;
     }
     setAddingTrader(true);
     setError(null);
     try {
       const message = await addTrackedTrader(wallet);
+      storeTraderWinRates(wallet, rates);
+      setTraderWinRates(loadTraderWinRates());
       setTraders(await getTrackedTraders());
       setLiveWallet("");
+      setLiveNbaWinRate(String(BTB_NBA_WIN_RATE));
+      setLiveNflWinRate(String(BTB_NFL_WIN_RATE));
       setSuccess(message);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to add trader");
@@ -96,17 +161,26 @@ export default function SettingsPage() {
   };
 
   const handleSetPaperWallet = async () => {
-    const wallet = paperWallet.trim();
+    const wallet = resolveWallet(paperWallet);
     if (!WALLET_RE.test(wallet)) {
       setError("Enter a public wallet address that starts with 0x.");
+      return;
+    }
+    const rates = ratesForWallet(wallet, paperNbaWinRate, paperNflWinRate);
+    if (typeof rates === "string") {
+      setError(rates);
       return;
     }
     setSavingPaperWallet(true);
     setError(null);
     try {
       const saved = await setPaperCopyWallet(wallet);
+      storeTraderWinRates(wallet, rates);
+      setTraderWinRates(loadTraderWinRates());
       setPaperSource(saved);
       setPaperWallet("");
+      setPaperNbaWinRate(String(BTB_NBA_WIN_RATE));
+      setPaperNflWinRate(String(BTB_NFL_WIN_RATE));
       setSuccess("Paper wallet added");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to set paper wallet");
@@ -154,7 +228,7 @@ export default function SettingsPage() {
     }
   };
 
-  const handleChange = (key: keyof StrategySettings, value: number | boolean) => {
+  const handleChange = (key: keyof StrategySettings, value: number | boolean | string) => {
     if (settings) setSettings({ ...settings, [key]: value });
   };
 
@@ -169,6 +243,13 @@ export default function SettingsPage() {
         max_open_exposure_usd: settings.max_open_exposure_usd,
         max_price_difference_cents: settings.max_price_difference_cents,
         max_signal_age_seconds: settings.max_signal_age_seconds,
+        sizing_mode: settings.sizing_mode ?? "kelly",
+        kelly_fraction: settings.kelly_fraction ?? 0.25,
+        kelly_bankroll_usd: settings.kelly_bankroll_usd ?? 15,
+        kelly_probability_source: settings.kelly_probability_source ?? "manual",
+        kelly_probability: settings.kelly_probability ?? 0.54,
+        kelly_edge: settings.kelly_edge ?? 0.3,
+        kelly_one_bet_per_game: settings.kelly_one_bet_per_game ?? true,
         price_recovery_monitoring_enabled: settings.price_recovery_monitoring_enabled,
         copy_source_exits: settings.copy_source_exits,
       });
@@ -248,9 +329,9 @@ export default function SettingsPage() {
         <>
           <Card
             title="Tracked wallets"
-            description="Live copies follow these public addresses. Saving a wallet does not place an order."
+            description="Live copies follow these public addresses. Leave the wallet blank to use Break the Bank. NBA 42.1% and NFL 53.4% are his defaults; any other wallet still needs both rates."
           >
-            <div className="flex flex-col gap-3 sm:flex-row">
+            <div className="flex flex-col gap-3">
               <input
                 type="text"
                 value={liveWallet}
@@ -261,26 +342,65 @@ export default function SettingsPage() {
                     void handleAddLiveWallet();
                   }
                 }}
-                placeholder="0x…"
+                placeholder="Leave blank for Break the Bank"
                 className={walletInputClass}
               />
-              <Button onClick={handleAddLiveWallet} disabled={addingTrader} className="sm:w-auto">
-                {addingTrader ? "Adding…" : "Add live wallet"}
-              </Button>
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-gray-600">NBA win rate %</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.1"
+                    value={liveNbaWinRate}
+                    onChange={(e) => setLiveNbaWinRate(e.target.value)}
+                    placeholder="42.1"
+                    aria-label="NBA sports win rate percent"
+                    className={inputClass}
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-gray-600">NFL win rate %</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.1"
+                    value={liveNflWinRate}
+                    onChange={(e) => setLiveNflWinRate(e.target.value)}
+                    placeholder="53.4"
+                    aria-label="NFL sports win rate percent"
+                    className={inputClass}
+                  />
+                </label>
+                <Button onClick={handleAddLiveWallet} disabled={addingTrader} className="sm:w-auto">
+                  {addingTrader ? "Adding…" : "Add live wallet"}
+                </Button>
+              </div>
             </div>
             <div className="mt-5 border-t border-gray-100 pt-4">
               {traders.length === 0 ? (
                 <Empty>No live wallets yet.</Empty>
               ) : (
                 <ul className="space-y-2">
-                  {traders.map((trader) => (
+                  {traders.map((trader) => {
+                    const rates = traderWinRates[trader.wallet.toLowerCase()];
+                    return (
                     <li
                       key={trader.wallet}
                       className="flex items-center justify-between gap-3 rounded-lg bg-gray-50 px-3 py-2"
                     >
-                      <p className="truncate font-mono text-sm text-gray-800" title={trader.wallet}>
-                        {shortWallet(trader.wallet)}
-                      </p>
+                      <div className="min-w-0">
+                        <p className="truncate font-mono text-sm text-gray-800" title={trader.wallet}>
+                          {shortWallet(trader.wallet)}
+                        </p>
+                        <p className="text-xs text-gray-500">
+                          {rates
+                            ? `NBA ${rates.nba}% · NFL ${rates.nfl}%`
+                            : "NBA and NFL win rates not saved on this browser"}
+                        </p>
+                      </div>
                       <button
                         type="button"
                         onClick={() => handleRemoveTrader(trader.wallet)}
@@ -291,7 +411,8 @@ export default function SettingsPage() {
                         {removingTrader === trader.wallet ? "…" : "Remove"}
                       </button>
                     </li>
-                  ))}
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -346,6 +467,99 @@ export default function SettingsPage() {
             </div>
           </Card>
 
+          <Card
+            title="Kelly size"
+            description="On by default. Each live copy spends a quarter-Kelly fraction of the bankroll at his fill, using the adaptive NBA/NFL rate. Max open exposure stays a separate cap — set it to $70 yourself. If Kelly size is under the US minimum, skip; do not bump to $3."
+          >
+            <div className="divide-y divide-gray-100">
+              <label className="flex items-start gap-3 py-3">
+                <input
+                  type="checkbox"
+                  checked={(settings.sizing_mode ?? "kelly") === "kelly"}
+                  onChange={(e) => handleChange("sizing_mode", e.target.checked ? "kelly" : "fixed")}
+                  className="mt-1"
+                />
+                <span>
+                  <span className="block text-sm font-medium text-gray-900">Use fractional Kelly</span>
+                  <span className="text-sm text-gray-500">
+                    On by default. Off uses the flat stake per trade.
+                  </span>
+                </span>
+              </label>
+              <Field label="Kelly bankroll" hint="Dollars Kelly sizes against. Default $15. Not the exposure cap.">
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  max="1000"
+                  value={settings.kelly_bankroll_usd ?? 15}
+                  onChange={(e) => handleChange("kelly_bankroll_usd", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Kelly fraction" hint="1 is full Kelly. 0.25 is quarter Kelly.">
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.05"
+                  max="1"
+                  value={settings.kelly_fraction ?? 0.25}
+                  onChange={(e) => handleChange("kelly_fraction", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Probability source" hint="Manual uses the number below. Market plus edge adds that edge to his fill.">
+                <select
+                  value={settings.kelly_probability_source ?? "manual"}
+                  onChange={(e) => handleChange("kelly_probability_source", e.target.value)}
+                  className={`${inputClass} w-auto min-w-[12rem]`}
+                >
+                  <option value="manual">Manual probability</option>
+                  <option value="market_plus_edge">His fill plus edge</option>
+                </select>
+              </Field>
+              {(settings.kelly_probability_source ?? "manual") === "manual" ? (
+                <Field label="Win probability" hint="Sports starting rate. 0.54 is Break the Bank's historical sports win rate.">
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max="0.99"
+                    value={settings.kelly_probability ?? 0.54}
+                    onChange={(e) => handleChange("kelly_probability", parseFloat(e.target.value))}
+                    className={inputClass}
+                  />
+                </Field>
+              ) : (
+                <Field label="Edge over his fill" hint="Added to his fill to get p. 0.30 at a 40¢ fill is 70%.">
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    max="0.5"
+                    value={settings.kelly_edge ?? 0.3}
+                    onChange={(e) => handleChange("kelly_edge", parseFloat(e.target.value))}
+                    className={inputClass}
+                  />
+                </Field>
+              )}
+              <label className="flex items-start gap-3 py-3">
+                <input
+                  type="checkbox"
+                  checked={settings.kelly_one_bet_per_game ?? true}
+                  onChange={(e) => handleChange("kelly_one_bet_per_game", e.target.checked)}
+                  className="mt-1"
+                />
+                <span>
+                  <span className="block text-sm font-medium text-gray-900">One Kelly bet per game</span>
+                  <span className="text-sm text-gray-500">
+                    Moneyline and spreads on the same NBA or NFL game share one stake. Extra fills are skipped.
+                  </span>
+                </span>
+              </label>
+            </div>
+          </Card>
+
           <Card title="When to copy">
             <div className="space-y-4">
               <label className="flex items-start gap-3">
@@ -388,9 +602,9 @@ export default function SettingsPage() {
         <>
           <Card
             title="Tracked wallets"
-            description="Paper monitoring follows this public address. Saving a wallet does not place an order."
+            description="Paper monitoring follows this public address. Leave the wallet blank to use Break the Bank. NBA 42.1% and NFL 53.4% are his defaults; any other wallet still needs both rates."
           >
-            <div className="flex flex-col gap-3 sm:flex-row">
+            <div className="flex flex-col gap-3">
               <input
                 type="text"
                 value={paperWallet}
@@ -401,12 +615,42 @@ export default function SettingsPage() {
                     void handleSetPaperWallet();
                   }
                 }}
-                placeholder="0x…"
+                placeholder="Leave blank for Break the Bank"
                 className={walletInputClass}
               />
-              <Button onClick={handleSetPaperWallet} disabled={savingPaperWallet} className="sm:w-auto">
-                {savingPaperWallet ? "Adding…" : "Add paper wallet"}
-              </Button>
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-gray-600">NBA win rate %</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.1"
+                    value={paperNbaWinRate}
+                    onChange={(e) => setPaperNbaWinRate(e.target.value)}
+                    placeholder="42.1"
+                    aria-label="Paper NBA sports win rate percent"
+                    className={inputClass}
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-gray-600">NFL win rate %</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.1"
+                    value={paperNflWinRate}
+                    onChange={(e) => setPaperNflWinRate(e.target.value)}
+                    placeholder="53.4"
+                    aria-label="Paper NFL sports win rate percent"
+                    className={inputClass}
+                  />
+                </label>
+                <Button onClick={handleSetPaperWallet} disabled={savingPaperWallet} className="sm:w-auto">
+                  {savingPaperWallet ? "Adding…" : "Add paper wallet"}
+                </Button>
+              </div>
             </div>
             <div className="mt-5 border-t border-gray-100 pt-4">
               {!paperSource ? (
@@ -414,9 +658,16 @@ export default function SettingsPage() {
               ) : (
                 <ul className="space-y-2">
                   <li className="flex items-center justify-between gap-3 rounded-lg bg-gray-50 px-3 py-2">
-                    <p className="truncate font-mono text-sm text-gray-800" title={paperSource}>
-                      {shortWallet(paperSource)}
-                    </p>
+                    <div className="min-w-0">
+                      <p className="truncate font-mono text-sm text-gray-800" title={paperSource}>
+                        {shortWallet(paperSource)}
+                      </p>
+                      <p className="text-xs text-gray-500">
+                        {traderWinRates[paperSource.toLowerCase()]
+                          ? `NBA ${traderWinRates[paperSource.toLowerCase()].nba}% · NFL ${traderWinRates[paperSource.toLowerCase()].nfl}%`
+                          : "NBA and NFL win rates not saved on this browser"}
+                      </p>
+                    </div>
                     <button
                       type="button"
                       onClick={() => void handleRemovePaperWallet()}

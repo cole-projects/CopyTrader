@@ -190,6 +190,7 @@ class PaperBacktestTests(unittest.TestCase):
         self.db.add(
             StrategySettings(
                 id="singleton",
+                sizing_mode="fixed",
                 fixed_stake_usd=5.0,
                 max_open_exposure_usd=50.0,
                 max_price_difference_cents=5.0,

@@ -260,6 +260,23 @@ def _activity_rows(payload) -> tuple[list, dict]:
     return [], {}
 
 
+def fetch_activity_page(
+    wallet: str, cursor: str | None = None, limit: int = 500
+) -> tuple[list, dict]:
+    """One page of public Polymarket activity. Newest first."""
+    params = {"user": wallet, "limit": max(1, min(int(limit), 500))}
+    if cursor:
+        params["cursor"] = cursor
+    response = httpx.get(
+        f"{DATA_API}/v2/activity",
+        params=params,
+        headers=_HTTP_HEADERS,
+        timeout=10.0,
+    )
+    response.raise_for_status()
+    return _activity_rows(response.json())
+
+
 last_fetch_stats: dict = {}
 
 

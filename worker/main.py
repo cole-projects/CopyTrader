@@ -15,6 +15,7 @@ from app.models.trader import TrackedTrader
 from app.services.paper_copy import copy_new_paper_trades
 from app.services.price_window import signal_age_seconds
 from app.services.wallet_activity import normalize_wallet
+from app.services.adaptive import sync_adaptive_model
 from app.services.position_closer import close_positions
 from app.services.position_marks import sync_exchange_holdings
 from monitor import SourceTradeMonitor
@@ -123,6 +124,7 @@ def _retry_live_price_waits(db, matcher, risk_engine, live_executor, execution_m
             ),
             tick_size=verified.tick_size,
             minimum_qty=verified.minimum_qty,
+            current_us_price=quote,
         )
         _PRICE_WAITS.pop(key, None)
         if execution:
@@ -245,6 +247,16 @@ def main():
             logger.info(f"Worker heartbeat #{iteration}")
 
             db.expire_all()
+            try:
+                adaptive = sync_adaptive_model(db)
+                if adaptive.get("ingested") or adaptive.get("settled"):
+                    logger.info(
+                        "Adaptive model ingested %s settled %s",
+                        adaptive.get("ingested"),
+                        adaptive.get("settled"),
+                    )
+            except Exception:
+                logger.warning("Adaptive model sync failed", exc_info=True)
             try:
                 synced = sync_exchange_holdings(db)
                 adopted = synced.get("adopted") or 0
@@ -437,6 +449,7 @@ def main():
                             ),
                             tick_size=verified.tick_size,
                             minimum_qty=verified.minimum_qty,
+                            current_us_price=quote,
                         )
                         label = "LIVE"
                     else:

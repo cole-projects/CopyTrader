@@ -18,6 +18,14 @@ class StrategySettings(Base):
     paper_max_price_difference_cents = Column(Float, default=5.0)
     paper_max_signal_age_seconds = Column(Integer, default=180)
 
+    sizing_mode = Column(String(32), default="kelly")
+    kelly_fraction = Column(Float, default=0.25)
+    kelly_bankroll_usd = Column(Float, default=15.0)
+    kelly_probability_source = Column(String(32), default="manual")
+    kelly_probability = Column(Float, default=0.54)
+    kelly_edge = Column(Float, default=0.30)
+    kelly_one_bet_per_game = Column(Boolean, default=True)
+
     paper_mode = Column(Boolean, default=True)
     live_trading_enabled = Column(Boolean, default=False)
 
