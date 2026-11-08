@@ -6,10 +6,11 @@ from app.database import Base
 
 
 class AdaptiveSportModel(Base):
-    """Running NBA/NFL win-rate prior. Kelly reads `probability`."""
+    """Running NBA/NFL win-rate prior per tracked wallet. Kelly reads `probability`."""
 
     __tablename__ = "adaptive_sport_models"
 
+    source_wallet = Column(String(255), primary_key=True)
     sport = Column(String(8), primary_key=True)
     alpha = Column(Float, nullable=False)
     beta = Column(Float, nullable=False)
@@ -77,8 +78,7 @@ class AdaptiveSyncState(Base):
 
     __tablename__ = "adaptive_sync_state"
 
-    id = Column(String(32), primary_key=True, default="btb")
-    source_wallet = Column(String(255), nullable=False)
+    source_wallet = Column(String(255), primary_key=True)
     head_timestamp = Column(DateTime, nullable=True)
     backfill_cursor = Column(String(1024), nullable=True)
     backfill_done = Column(Boolean, default=False, nullable=False)

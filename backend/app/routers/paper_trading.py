@@ -1,3 +1,5 @@
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from datetime import datetime
@@ -5,6 +7,7 @@ from uuid import uuid4
 from app.database import get_db
 from app.models.paper_trading import PaperPosition, PaperOrder, PaperAccount
 from app.models.settings import StrategySettings
+from app.services.adaptive import rates_for_wallet, seed_wallet_rates
 from app.services.paper_backtest import clear_paper_source, run_paper_backtest, set_paper_source
 from app.services.paper_copy import copy_new_paper_trades
 from app.services.paper_marks import mark_paper_positions
@@ -102,12 +105,15 @@ async def get_paper_balance(db: Session = Depends(get_db)):
         db.add(account)
         db.commit()
 
+    rates = rates_for_wallet(db, account.test_wallet) if account.test_wallet else {}
     return {
         "current_balance": account.current_balance,
         "initial_balance": account.initial_balance,
         "available_funds": account.current_balance,
         "test_wallet": account.test_wallet or "Not set",
         "mode": "paper",
+        "nba_win_rate": rates.get("nba"),
+        "nfl_win_rate": rates.get("nfl"),
     }
 
 
@@ -333,12 +339,23 @@ async def paper_history(db: Session = Depends(get_db)):
 
 
 @router.post("/source")
-async def set_paper_copy_source(wallet: str, db: Session = Depends(get_db)):
+async def set_paper_copy_source(
+    wallet: str,
+    nba_win_rate: Optional[float] = None,
+    nfl_win_rate: Optional[float] = None,
+    db: Session = Depends(get_db),
+):
     try:
+        rates = seed_wallet_rates(db, wallet, nba_win_rate, nfl_win_rate)
         account = set_paper_source(db, wallet)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"status": "ok", "wallet": account.test_wallet}
+    return {
+        "status": "ok",
+        "wallet": account.test_wallet,
+        "nba_win_rate": rates.get("nba"),
+        "nfl_win_rate": rates.get("nfl"),
+    }
 
 
 @router.delete("/source")

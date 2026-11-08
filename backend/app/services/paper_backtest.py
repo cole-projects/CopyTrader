@@ -306,7 +306,17 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
         if key in by_market:
             skip("already_open")
             continue
-        stake_now, kelly_skip = copy_stake(strategy, event["price"]) if strategy else (stake, None)
+        stake_now, kelly_skip = (
+            copy_stake(
+                strategy,
+                event["price"],
+                market_id=event.get("slug") or event.get("international_market_id"),
+                db=db,
+                source_wallet=cleaned,
+            )
+            if strategy
+            else (stake, None)
+        )
         if kelly_skip:
             skip(kelly_skip.lower())
             unopened.add(key)

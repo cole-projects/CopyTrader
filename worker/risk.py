@@ -82,6 +82,7 @@ class RiskEngine:
                 db=self.db,
                 us_ask=current_us_price,
                 max_price_diff_cents=max_price_diff_cents,
+                source_wallet=source_trader_wallet,
             )
             if kelly_skip:
                 return RiskEvaluation(
@@ -89,7 +90,11 @@ class RiskEngine:
                     reason_code=kelly_skip,
                     details={
                         "source_price": source_price,
-                        "message": "No Kelly edge at his fill price",
+                        "message": (
+                            "No seeded NBA/NFL rate for this market"
+                            if kelly_skip == "KELLY_NO_RATE"
+                            else "No Kelly edge at his fill price"
+                        ),
                     },
                 )
         else:

@@ -66,7 +66,9 @@ def resolve_probability(
     market_price: float,
     market_id: str | None = None,
     db: Session | None = None,
+    source_wallet: str | None = None,
 ) -> float | None:
+    """Win rate p for Kelly. Manual uses that wallet's seeded NBA or NFL rate, not 54%."""
     source = (getattr(strategy, "kelly_probability_source", None) or "manual").strip().lower()
     if source == "market_plus_edge":
         try:
@@ -77,19 +79,14 @@ def resolve_probability(
             return clip_probability(float(market_price) + edge)
         except (TypeError, ValueError):
             return None
-    if db is not None and market_id:
-        from app.services.adaptive import probability_for_market
+    if db is None:
+        return None
+    from app.services.adaptive import current_probability, sport_from_slug
 
-        adaptive = probability_for_market(db, market_id)
-        if adaptive is not None:
-            return adaptive
-    raw = getattr(strategy, "kelly_probability", None)
-    if raw is None:
+    sport = sport_from_slug(market_id)
+    if sport not in ("nba", "nfl"):
         return None
-    try:
-        return clip_probability(float(raw))
-    except (TypeError, ValueError):
-        return None
+    return current_probability(db, sport, source_wallet)
 
 
 def _tolerance_cents(strategy, override: float | None) -> float:
@@ -136,6 +133,7 @@ def copy_stake(
     db: Session | None = None,
     us_ask: float | None = None,
     max_price_diff_cents: float | None = None,
+    source_wallet: str | None = None,
 ) -> tuple[float, str | None]:
     """Dollar stake for this copy. Reason is set when Kelly says skip."""
     fallback = float(getattr(strategy, "fixed_stake_usd", None) or 3.0)
@@ -147,9 +145,11 @@ def copy_stake(
         return 0.0, skip
     if pi is None:
         return 0.0, "KELLY_NO_EDGE"
-    probability = resolve_probability(strategy, pi, market_id=market_id, db=db)
+    probability = resolve_probability(
+        strategy, pi, market_id=market_id, db=db, source_wallet=source_wallet
+    )
     if probability is None:
-        return 0.0, "KELLY_NO_EDGE"
+        return 0.0, "KELLY_NO_RATE"
     fraction = getattr(strategy, "kelly_fraction", None)
     bankroll = getattr(strategy, "kelly_bankroll_usd", None)
     stake = kelly_stake_usd(

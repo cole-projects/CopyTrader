@@ -12,6 +12,7 @@ from app.database import get_db
 from app.models.trader import TrackedTrader, TraderCursor
 from app.models.signal import SourceTradeEvent
 from app.adapters.polymarket_client import PolymarketClient
+from app.services.adaptive import rates_for_wallet, seed_wallet_rates
 from app.services.wallet_activity import normalize_wallet
 from app.timefmt import iso_utc
 
@@ -23,41 +24,59 @@ router = APIRouter(prefix="/api/source", tags=["source_monitoring"])
 async def add_tracked_trader(
     wallet_address: str,
     nickname: Optional[str] = None,
+    nba_win_rate: Optional[float] = None,
+    nfl_win_rate: Optional[float] = None,
     db: Session = Depends(get_db),
 ):
-    """Add a new trader to monitor."""
+    """Add a new trader to monitor and seed that wallet's NBA/NFL rates."""
     try:
-        # Check if already tracked
-        existing = db.query(TrackedTrader).filter_by(wallet_address=wallet_address).first()
+        cleaned = normalize_wallet(wallet_address)
+        if not cleaned:
+            return {
+                "status": "error",
+                "message": "Enter a public wallet address that starts with 0x.",
+            }
+        try:
+            rates = seed_wallet_rates(db, cleaned, nba_win_rate, nfl_win_rate)
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+        existing = db.query(TrackedTrader).filter_by(wallet_address=cleaned).first()
         if existing and existing.is_active:
-            return {"status": "ok", "message": "Trader already tracked", "wallet": wallet_address}
+            return {
+                "status": "ok",
+                "message": "Trader already tracked",
+                "wallet": cleaned,
+                "nba_win_rate": rates.get("nba"),
+                "nfl_win_rate": rates.get("nfl"),
+            }
         if existing:
-            db.query(TraderCursor).filter_by(wallet_address=wallet_address).delete()
+            db.query(TraderCursor).filter_by(wallet_address=cleaned).delete()
             db.delete(existing)
             db.flush()
 
         trader = TrackedTrader(
-            wallet_address=wallet_address,
+            wallet_address=cleaned,
             nickname=nickname,
             platform="polymarket_international",
             is_active=True,
         )
         db.add(trader)
 
-        # Initialize cursor for this trader
         cursor = TraderCursor(
-            wallet_address=wallet_address,
+            wallet_address=cleaned,
             last_processed_timestamp=None,
             cursor=None,
         )
         db.add(cursor)
         db.commit()
 
-        logger.info(f"Added trader: {wallet_address}")
+        logger.info(f"Added trader: {cleaned}")
         return {
             "status": "ok",
             "message": "Trader added and monitoring started",
-            "wallet": wallet_address,
+            "wallet": cleaned,
+            "nba_win_rate": rates.get("nba"),
+            "nfl_win_rate": rates.get("nfl"),
         }
     except Exception as e:
         db.rollback()
@@ -120,8 +139,13 @@ async def list_tracked_traders(
                 "nickname": t.nickname,
                 "is_active": t.is_active,
                 "last_seen": iso_utc(t.last_seen_event_time),
+                **{
+                    "nba_win_rate": rates.get("nba"),
+                    "nfl_win_rate": rates.get("nfl"),
+                },
             }
             for t in traders
+            for rates in [rates_for_wallet(db, t.wallet_address)]
         ],
     }
 

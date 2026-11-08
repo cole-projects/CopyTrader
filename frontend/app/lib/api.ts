@@ -76,7 +76,6 @@ export interface StrategySettings {
   kelly_fraction?: number;
   kelly_bankroll_usd?: number;
   kelly_probability_source?: string;
-  kelly_probability?: number;
   kelly_edge?: number;
   kelly_one_bet_per_game?: boolean;
   paper_mode: boolean;
@@ -155,6 +154,8 @@ export interface TrackedTrader {
   nickname: string | null;
   is_active: boolean;
   last_seen: string | null;
+  nba_win_rate?: number | null;
+  nfl_win_rate?: number | null;
 }
 
 export async function getTrackedTraders(): Promise<TrackedTrader[]> {
@@ -176,8 +177,14 @@ export async function removeTrackedTrader(walletAddress: string): Promise<string
   return data.message || "Wallet removed";
 }
 
-export async function addTrackedTrader(walletAddress: string): Promise<string> {
+export async function addTrackedTrader(
+  walletAddress: string,
+  nbaWinRate?: number,
+  nflWinRate?: number
+): Promise<string> {
   const query = new URLSearchParams({ wallet_address: walletAddress.trim() });
+  if (nbaWinRate != null) query.set("nba_win_rate", String(nbaWinRate));
+  if (nflWinRate != null) query.set("nfl_win_rate", String(nflWinRate));
   const res = await fetch(`${API_BASE}/api/source/traders/add?${query}`, { method: "POST" });
   const data = await res.json();
   if (!res.ok || data.status === "error") {
@@ -248,8 +255,14 @@ function apiError(data: { detail?: unknown; message?: string }, fallback: string
   return data.message || fallback;
 }
 
-export async function setPaperCopyWallet(walletAddress: string): Promise<string> {
+export async function setPaperCopyWallet(
+  walletAddress: string,
+  nbaWinRate?: number,
+  nflWinRate?: number
+): Promise<string> {
   const query = new URLSearchParams({ wallet: walletAddress.trim() });
+  if (nbaWinRate != null) query.set("nba_win_rate", String(nbaWinRate));
+  if (nflWinRate != null) query.set("nfl_win_rate", String(nflWinRate));
   const res = await fetch(`${API_BASE}/api/paper/source?${query}`, { method: "POST" });
   const data = await res.json();
   if (!res.ok || data.status === "error") {
@@ -445,6 +458,8 @@ export async function getPaperBalance(): Promise<{
   available_funds: number;
   test_wallet: string;
   mode: string;
+  nba_win_rate?: number | null;
+  nfl_win_rate?: number | null;
 }> {
   const res = await fetch(`${API_BASE}/api/paper/balance`, {
     cache: "no-store",

@@ -366,6 +366,7 @@ class LiveExecutor:
             db=self.db,
             us_ask=current_us_price,
             max_price_diff_cents=tolerance_cents,
+            source_wallet=source_trader_wallet,
         )
         if kelly_skip or stake <= 0:
             logger.info("Live order skipped: %s", kelly_skip or "KELLY_NO_EDGE")

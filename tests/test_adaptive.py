@@ -11,15 +11,20 @@ from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
 from app.models.adaptive import AdaptiveFill, AdaptiveObservation, AdaptiveSportModel
+from app.models.paper_trading import PaperAccount
 from app.models.settings import StrategySettings
+from app.models.trader import TrackedTrader
 from app.services.adaptive import (
     BREAK_THE_BANK,
+    USER_PRIOR_GAMES,
     apply_observation,
     current_probability,
     ensure_seeded,
     record_fill,
+    seed_wallet_rates,
     sport_from_slug,
     sync_adaptive_model,
+    _wallets_to_sync,
 )
 from app.services.kelly import copy_stake, kelly_stake_usd
 from app.services.wallet_activity import is_copyable_sports_trade, is_sports_trade
@@ -148,12 +153,12 @@ class AdaptiveModelTests(unittest.TestCase):
         settings = StrategySettings(
             sizing_mode="kelly",
             kelly_probability_source="manual",
-            kelly_probability=0.70,
             kelly_fraction=0.25,
             kelly_bankroll_usd=15,
         )
-        without_model, _ = copy_stake(settings, 0.40)
-        self.assertAlmostEqual(without_model, 1.875)
+        without_model, without_reason = copy_stake(settings, 0.40)
+        self.assertEqual(without_model, 0.0)
+        self.assertEqual(without_reason, "KELLY_NO_RATE")
         stake, reason = copy_stake(
             settings,
             0.40,
@@ -170,6 +175,57 @@ class AdaptiveModelTests(unittest.TestCase):
         self.assertEqual(sport_from_slug("aec-nba-atl-was-2026-11-04"), "nba")
         self.assertEqual(sport_from_slug("asc-nfl-chi-sea-2026-11-03-neg-3pt5"), "nfl")
         self.assertEqual(sport_from_slug("nba-atl-was-2026-11-04-total-o225"), "nba")
+
+    def test_invalid_wallet_does_not_seed_break_the_bank(self):
+        with self.assertRaises(ValueError):
+            seed_wallet_rates(self.db, "not-a-wallet", 55, 48)
+        self.assertAlmostEqual(current_probability(self.db, "nba"), 0.421)
+
+    def test_typed_rates_seed_a_new_wallet_without_changing_btb(self):
+        other = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        seed_wallet_rates(self.db, other, 55, 48)
+        self.assertAlmostEqual(current_probability(self.db, "nba", other), 0.55)
+        self.assertAlmostEqual(current_probability(self.db, "nfl", other), 0.48)
+        self.assertAlmostEqual(current_probability(self.db, "nba"), 0.421)
+        row = (
+            self.db.query(AdaptiveSportModel)
+            .filter_by(source_wallet=other, sport="nba")
+            .one()
+        )
+        self.assertEqual(row.prior_games, USER_PRIOR_GAMES)
+
+    def test_reseed_does_not_reset_break_the_bank(self):
+        apply_observation(self.db, "nba", 1.0)
+        seed_wallet_rates(self.db, BREAK_THE_BANK, 99, 99)
+        self.assertAlmostEqual(current_probability(self.db, "nba"), 115.091 / 272.0, places=5)
+
+    def test_kelly_reads_that_wallet_rate(self):
+        other = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        seed_wallet_rates(self.db, other, 70, 70)
+        settings = StrategySettings(
+            sizing_mode="kelly",
+            kelly_probability_source="manual",
+            kelly_fraction=0.25,
+            kelly_bankroll_usd=15,
+        )
+        stake, reason = copy_stake(
+            settings,
+            0.40,
+            market_id="aec-nba-atl-was-2026-11-04",
+            db=self.db,
+            source_wallet=other,
+        )
+        self.assertIsNone(reason)
+        self.assertAlmostEqual(stake, kelly_stake_usd(0.70, 0.40, 0.25, 15))
+
+    def test_heartbeat_includes_live_and_paper_wallets(self):
+        other = "0xcccccccccccccccccccccccccccccccccccccccc"
+        seed_wallet_rates(self.db, other, 50, 50)
+        self.db.add(TrackedTrader(wallet_address=other, is_active=True))
+        self.db.add(PaperAccount(id="singleton", test_wallet=other))
+        self.db.commit()
+        wallets = _wallets_to_sync(self.db)
+        self.assertEqual(set(wallets), {BREAK_THE_BANK, other})
 
 
 if __name__ == "__main__":

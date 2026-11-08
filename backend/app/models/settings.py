@@ -22,7 +22,6 @@ class StrategySettings(Base):
     kelly_fraction = Column(Float, default=0.25)
     kelly_bankroll_usd = Column(Float, default=15.0)
     kelly_probability_source = Column(String(32), default="manual")
-    kelly_probability = Column(Float, default=0.54)
     kelly_edge = Column(Float, default=0.30)
     kelly_one_bet_per_game = Column(Boolean, default=True)
 

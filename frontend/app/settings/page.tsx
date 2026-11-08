@@ -130,8 +130,17 @@ export default function SettingsPage() {
         ]);
         if (data) setSettings(data);
         setTraders(tracked);
+        for (const trader of tracked) {
+          if (trader.nba_win_rate != null && trader.nfl_win_rate != null) {
+            storeTraderWinRates(trader.wallet, { nba: trader.nba_win_rate, nfl: trader.nfl_win_rate });
+          }
+        }
         const source = paper?.test_wallet && WALLET_RE.test(paper.test_wallet) ? paper.test_wallet : null;
         setPaperSource(source);
+        if (source && paper?.nba_win_rate != null && paper?.nfl_win_rate != null) {
+          storeTraderWinRates(source, { nba: paper.nba_win_rate, nfl: paper.nfl_win_rate });
+        }
+        setTraderWinRates(loadTraderWinRates());
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load settings");
       } finally {
@@ -156,7 +165,7 @@ export default function SettingsPage() {
     setAddingTrader(true);
     setError(null);
     try {
-      const message = await addTrackedTrader(wallet);
+      const message = await addTrackedTrader(wallet, rates.nba, rates.nfl);
       storeTraderWinRates(wallet, rates);
       setTraderWinRates(loadTraderWinRates());
       setTraders(await getTrackedTraders());
@@ -185,7 +194,7 @@ export default function SettingsPage() {
     setSavingPaperWallet(true);
     setError(null);
     try {
-      const saved = await setPaperCopyWallet(wallet);
+      const saved = await setPaperCopyWallet(wallet, rates.nba, rates.nfl);
       storeTraderWinRates(wallet, rates);
       setTraderWinRates(loadTraderWinRates());
       setPaperSource(saved);
@@ -258,7 +267,6 @@ export default function SettingsPage() {
         kelly_fraction: settings.kelly_fraction ?? 0.25,
         kelly_bankroll_usd: settings.kelly_bankroll_usd ?? 15,
         kelly_probability_source: settings.kelly_probability_source ?? "manual",
-        kelly_probability: settings.kelly_probability ?? 0.54,
         kelly_edge: settings.kelly_edge ?? 0.3,
         kelly_one_bet_per_game: settings.kelly_one_bet_per_game ?? true,
         price_recovery_monitoring_enabled: settings.price_recovery_monitoring_enabled,
@@ -340,7 +348,7 @@ export default function SettingsPage() {
         <>
           <Card
             title="Tracked wallets"
-            description="Live copies follow these public addresses. Leave the wallet blank to use Break the Bank. NBA 42.1% and NFL 53.4% are his defaults; any other wallet still needs both rates."
+            description="Live copies follow these public addresses. Leave the wallet blank to use Break the Bank. NBA and NFL percentages save on the server and seed that wallet's adaptive rates; Break the Bank keeps 42.1 / 53.4. Any other wallet still needs both rates."
           >
             <div className="flex flex-col gap-3">
               <input
@@ -397,6 +405,8 @@ export default function SettingsPage() {
                 <ul className="space-y-2">
                   {traders.map((trader) => {
                     const rates = traderWinRates[trader.wallet.toLowerCase()];
+                    const nba = trader.nba_win_rate ?? rates?.nba;
+                    const nfl = trader.nfl_win_rate ?? rates?.nfl;
                     return (
                     <li
                       key={trader.wallet}
@@ -407,9 +417,9 @@ export default function SettingsPage() {
                           {shortWallet(trader.wallet)}
                         </p>
                         <p className="text-xs text-gray-500">
-                          {rates
-                            ? `NBA ${rates.nba}% · NFL ${rates.nfl}%`
-                            : "NBA and NFL win rates not saved on this browser"}
+                          {nba != null && nfl != null
+                            ? `NBA ${nba}% · NFL ${nfl}%`
+                            : "NBA and NFL win rates not seeded yet"}
                         </p>
                       </div>
                       <button
@@ -519,7 +529,7 @@ export default function SettingsPage() {
                   className={inputClass}
                 />
               </Field>
-              <Field label="Probability source" hint="Manual uses the number below. Market plus edge adds that edge to his fill.">
+              <Field label="Probability source" hint="Manual uses that wallet's seeded NBA or NFL rate. His fill plus edge adds that edge to the price.">
                 <select
                   value={settings.kelly_probability_source ?? "manual"}
                   onChange={(e) => handleChange("kelly_probability_source", e.target.value)}
@@ -529,19 +539,7 @@ export default function SettingsPage() {
                   <option value="market_plus_edge">His fill plus edge</option>
                 </select>
               </Field>
-              {(settings.kelly_probability_source ?? "manual") === "manual" ? (
-                <Field label="Win probability" hint="Sports starting rate. 0.54 is Break the Bank's historical sports win rate.">
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    max="0.99"
-                    value={settings.kelly_probability ?? 0.54}
-                    onChange={(e) => handleChange("kelly_probability", parseFloat(e.target.value))}
-                    className={inputClass}
-                  />
-                </Field>
-              ) : (
+              {(settings.kelly_probability_source ?? "manual") === "market_plus_edge" ? (
                 <Field label="Edge over his fill" hint="Added to his fill to get p. 0.30 at a 40¢ fill is 70%.">
                   <input
                     type="number"
@@ -553,7 +551,7 @@ export default function SettingsPage() {
                     className={inputClass}
                   />
                 </Field>
-              )}
+              ) : null}
               <label className="flex items-start gap-3 py-3">
                 <input
                   type="checkbox"
@@ -613,7 +611,7 @@ export default function SettingsPage() {
         <>
           <Card
             title="Tracked wallets"
-            description="Paper monitoring follows this public address. Leave the wallet blank to use Break the Bank. NBA 42.1% and NFL 53.4% are his defaults; any other wallet still needs both rates."
+            description="Paper monitoring follows this public address. Leave the wallet blank to use Break the Bank. NBA and NFL percentages save on the server and seed that wallet's adaptive rates; Break the Bank keeps 42.1 / 53.4. Any other wallet still needs both rates."
           >
             <div className="flex flex-col gap-3">
               <input
@@ -676,7 +674,7 @@ export default function SettingsPage() {
                       <p className="text-xs text-gray-500">
                         {traderWinRates[paperSource.toLowerCase()]
                           ? `NBA ${traderWinRates[paperSource.toLowerCase()].nba}% · NFL ${traderWinRates[paperSource.toLowerCase()].nfl}%`
-                          : "NBA and NFL win rates not saved on this browser"}
+                          : "NBA and NFL win rates not seeded yet"}
                       </p>
                     </div>
                     <button

@@ -15,7 +15,7 @@ from app.models.trader import TrackedTrader
 from app.services.paper_copy import copy_new_paper_trades
 from app.services.price_window import signal_age_seconds
 from app.services.wallet_activity import normalize_wallet
-from app.services.adaptive import sync_adaptive_model
+from app.services.adaptive import sync_tracked_wallets
 from app.services.position_closer import close_positions
 from app.services.position_marks import sync_exchange_holdings
 from monitor import SourceTradeMonitor
@@ -248,12 +248,13 @@ def main():
 
             db.expire_all()
             try:
-                adaptive = sync_adaptive_model(db)
+                adaptive = sync_tracked_wallets(db)
                 if adaptive.get("ingested") or adaptive.get("settled"):
                     logger.info(
-                        "Adaptive model ingested %s settled %s",
+                        "Adaptive model ingested %s settled %s across %s wallet(s)",
                         adaptive.get("ingested"),
                         adaptive.get("settled"),
+                        adaptive.get("wallets"),
                     )
             except Exception:
                 logger.warning("Adaptive model sync failed", exc_info=True)

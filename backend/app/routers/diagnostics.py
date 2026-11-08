@@ -112,7 +112,6 @@ async def get_current_settings(db: Session = Depends(get_db)):
             "kelly_fraction": strategy.kelly_fraction if strategy.kelly_fraction is not None else 0.25,
             "kelly_bankroll_usd": strategy.kelly_bankroll_usd if strategy.kelly_bankroll_usd is not None else 15.0,
             "kelly_probability_source": strategy.kelly_probability_source or "manual",
-            "kelly_probability": strategy.kelly_probability if strategy.kelly_probability is not None else 0.54,
             "kelly_edge": strategy.kelly_edge if strategy.kelly_edge is not None else 0.30,
             "kelly_one_bet_per_game": True if strategy.kelly_one_bet_per_game is None else bool(strategy.kelly_one_bet_per_game),
             "paper_mode": strategy.paper_mode,

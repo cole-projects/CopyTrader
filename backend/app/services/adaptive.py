@@ -47,6 +47,7 @@ SPORT_SEEDS = {
     "nba": {"games": 271, "rate": 0.421},
     "nfl": {"games": 283, "rate": 0.534},
 }
+USER_PRIOR_GAMES = 20
 
 
 def sport_from_slug(slug: str | None) -> str | None:
@@ -83,15 +84,41 @@ def _seed_alpha_beta(games: int, rate: float) -> tuple[float, float]:
     return alpha, beta
 
 
-def ensure_seeded(db: Session) -> None:
+def _norm_wallet(wallet: str | None) -> str:
+    from app.services.wallet_activity import normalize_wallet
+
+    return (normalize_wallet(wallet) or BREAK_THE_BANK).casefold()
+
+
+def parse_win_rate_percent(raw) -> float | None:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if 0 <= value <= 1:
+        return value
+    if 0 <= value <= 100:
+        return value / 100.0
+    return None
+
+
+def ensure_seeded(db: Session, wallet: str | None = None) -> None:
+    target = _norm_wallet(wallet or BREAK_THE_BANK)
     changed = False
     for sport, seed in SPORT_SEEDS.items():
-        row = db.query(AdaptiveSportModel).filter_by(sport=sport).first()
+        row = (
+            db.query(AdaptiveSportModel)
+            .filter_by(source_wallet=target, sport=sport)
+            .first()
+        )
         if row:
+            continue
+        if target != BREAK_THE_BANK:
             continue
         alpha, beta = _seed_alpha_beta(seed["games"], seed["rate"])
         db.add(
             AdaptiveSportModel(
+                source_wallet=target,
                 sport=sport,
                 alpha=alpha,
                 beta=beta,
@@ -105,25 +132,102 @@ def ensure_seeded(db: Session) -> None:
         db.commit()
 
 
-def current_probability(db: Session, sport: str) -> float | None:
-    ensure_seeded(db)
-    row = db.query(AdaptiveSportModel).filter_by(sport=sport).first()
+def seed_wallet_rates(db: Session, wallet: str, nba_percent, nfl_percent) -> dict:
+    """Save typed NBA/NFL percents as this wallet's starting rates.
+
+    Break the Bank keeps 42.1 / 53.4 (and any later updates). Other wallets
+    get a modest prior so heartbeat history can move the estimate.
+    """
+    from app.services.wallet_activity import normalize_wallet
+
+    cleaned = normalize_wallet(wallet)
+    if not cleaned:
+        raise ValueError("Enter a public wallet address that starts with 0x.")
+    target = cleaned.casefold()
+    nba = parse_win_rate_percent(nba_percent)
+    nfl = parse_win_rate_percent(nfl_percent)
+    if target == BREAK_THE_BANK:
+        ensure_seeded(db, target)
+        if nba is None or nfl is None:
+            return rates_for_wallet(db, target)
+    elif nba is None or nfl is None:
+        raise ValueError("Enter NBA and NFL sports win rates before saving this wallet.")
+    rates = {"nba": nba, "nfl": nfl}
+    for sport, rate in rates.items():
+        row = (
+            db.query(AdaptiveSportModel)
+            .filter_by(source_wallet=target, sport=sport)
+            .first()
+        )
+        if row:
+            continue
+        if target == BREAK_THE_BANK:
+            seed = SPORT_SEEDS[sport]
+            games, p = seed["games"], seed["rate"]
+        else:
+            games, p = USER_PRIOR_GAMES, rate
+        alpha, beta = _seed_alpha_beta(games, p)
+        db.add(
+            AdaptiveSportModel(
+                source_wallet=target,
+                sport=sport,
+                alpha=alpha,
+                beta=beta,
+                probability=p,
+                prior_games=games,
+                updated_at=datetime.utcnow(),
+            )
+        )
+    db.commit()
+    return rates_for_wallet(db, target)
+
+
+def rates_for_wallet(db: Session, wallet: str | None) -> dict[str, float]:
+    target = _norm_wallet(wallet)
+    ensure_seeded(db, target)
+    out: dict[str, float] = {}
+    for sport in SPORT_SEEDS:
+        row = (
+            db.query(AdaptiveSportModel)
+            .filter_by(source_wallet=target, sport=sport)
+            .first()
+        )
+        if row and row.probability is not None:
+            out[sport] = round(float(row.probability) * 100, 1)
+    return out
+
+
+def current_probability(db: Session, sport: str, wallet: str | None = None) -> float | None:
+    target = _norm_wallet(wallet)
+    ensure_seeded(db, target)
+    row = (
+        db.query(AdaptiveSportModel)
+        .filter_by(source_wallet=target, sport=sport)
+        .first()
+    )
     if row is None or row.probability is None:
         return None
     return clip_probability(row.probability)
 
 
-def probability_for_market(db: Session, market_id: str | None) -> float | None:
+def probability_for_market(
+    db: Session, market_id: str | None, wallet: str | None = None
+) -> float | None:
     sport = sport_from_slug(market_id)
     if not sport:
         return None
-    return current_probability(db, sport)
+    return current_probability(db, sport, wallet)
 
 
-def apply_observation(db: Session, sport: str, y: float) -> float:
+def apply_observation(db: Session, sport: str, y: float, wallet: str | None = None) -> float:
     """One Beta-Binomial update. y is 1 for a win, 0 for a loss, or a group mean."""
-    ensure_seeded(db)
-    row = db.query(AdaptiveSportModel).filter_by(sport=sport).first()
+    target = _norm_wallet(wallet)
+    ensure_seeded(db, target)
+    row = (
+        db.query(AdaptiveSportModel)
+        .filter_by(source_wallet=target, sport=sport)
+        .first()
+    )
     if row is None:
         raise ValueError(f"unknown sport {sport}")
     try:
@@ -158,11 +262,11 @@ def _group_key(sport: str, slug: str | None, market_id: str | None) -> str:
 
 
 def _sync_state(db: Session, wallet: str) -> AdaptiveSyncState:
-    row = db.query(AdaptiveSyncState).filter_by(id="btb").first()
+    target = _norm_wallet(wallet)
+    row = db.query(AdaptiveSyncState).filter_by(source_wallet=target).first()
     if row is None:
         row = AdaptiveSyncState(
-            id="btb",
-            source_wallet=wallet,
+            source_wallet=target,
             backfill_done=False,
         )
         db.add(row)
@@ -241,7 +345,7 @@ def record_fill(db: Session, event: dict, window_seconds: int | None = None) -> 
     if side != "BUY":
         _settle_open_fills(
             db,
-            wallet=event.get("source_trader_wallet") or BREAK_THE_BANK,
+            wallet=_norm_wallet(event.get("source_trader_wallet")),
             market_id=market_id,
             outcome=(event.get("outcome") or "").strip(),
             exit_price=event.get("price"),
@@ -253,13 +357,14 @@ def record_fill(db: Session, event: dict, window_seconds: int | None = None) -> 
     existing = db.query(AdaptiveFill).filter_by(id=fill_id).first()
     if existing:
         return existing
-    ensure_seeded(db)
-    p = current_probability(db, sport)
+    source_wallet = _norm_wallet(event.get("source_trader_wallet"))
+    ensure_seeded(db, source_wallet)
+    p = current_probability(db, sport, source_wallet)
     if p is None:
         return None
     fill = AdaptiveFill(
         id=fill_id,
-        source_wallet=(event.get("source_trader_wallet") or BREAK_THE_BANK).strip(),
+        source_wallet=source_wallet,
         sport=sport,
         game_key=_group_key(sport, slug, market_id),
         market_id=market_id,
@@ -327,14 +432,14 @@ def _maybe_apply_observation(db: Session, observation_id: str) -> None:
     y = sum(float(row.settled_result) for row in fills) / len(fills)
     obs.outcome = y
     obs.settled_at = max((row.settled_at or datetime.utcnow()) for row in fills)
-    apply_observation(db, obs.sport, y)
+    apply_observation(db, obs.sport, y, obs.source_wallet)
     obs.applied = True
     db.commit()
     logger.info(
         "Adaptive %s update: y=%.3f p=%.4f from %s fill(s) on %s",
         obs.sport,
         y,
-        current_probability(db, obs.sport) or 0,
+        current_probability(db, obs.sport, obs.source_wallet) or 0,
         len(fills),
         obs.game_key,
     )
@@ -527,3 +632,29 @@ def sync_adaptive_model(
 
     closed = settle_from_quotes(db, _quotes_for_open_fills(db, quotes))
     return {"ingested": ingested, "settled": closed}
+
+
+def _wallets_to_sync(db: Session) -> list[str]:
+    from app.models.paper_trading import PaperAccount
+    from app.models.trader import TrackedTrader
+
+    wallets = {_norm_wallet(BREAK_THE_BANK)}
+    for trader in db.query(TrackedTrader).filter_by(is_active=True).all():
+        wallets.add(_norm_wallet(trader.wallet_address))
+    account = db.query(PaperAccount).filter_by(id="singleton").first()
+    if account and account.test_wallet:
+        wallets.add(_norm_wallet(account.test_wallet))
+    return sorted(wallets)
+
+
+def sync_tracked_wallets(db: Session) -> dict:
+    """Heartbeat: seed BTB if needed, then ingest every tracked live and paper wallet."""
+    ensure_seeded(db)
+    ingested = 0
+    settled = 0
+    wallets = _wallets_to_sync(db)
+    for wallet in wallets:
+        result = sync_adaptive_model(db, wallet=wallet)
+        ingested += result.get("ingested") or 0
+        settled += result.get("settled") or 0
+    return {"ingested": ingested, "settled": settled, "wallets": len(wallets)}
