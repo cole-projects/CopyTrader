@@ -50,6 +50,17 @@ function parseWinRate(raw: string): number | null {
   return value;
 }
 
+function winRateError(nba: number | null, nfl: number | null): string | null {
+  const missing = [nba == null ? "NBA" : null, nfl == null ? "NFL" : null].filter(Boolean);
+  if (missing.length === 2) {
+    return "Enter NBA and NFL sports win rates before saving this wallet.";
+  }
+  if (missing.length === 1) {
+    return `Enter the ${missing[0]} sports win rate before saving this wallet.`;
+  }
+  return null;
+}
+
 function isBreakTheBank(wallet: string): boolean {
   return wallet.trim().toLowerCase() === BREAK_THE_BANK;
 }
