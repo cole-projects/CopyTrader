@@ -104,7 +104,16 @@ async def emergency_stop(db: Session = Depends(get_db)):
     }
 
 
-def _usd_balance(payload: dict) -> tuple[float | None, float | None, str]:
+def _number(value) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _usd_balance(payload: dict) -> tuple[float | None, float | None, float | None, str]:
     rows = payload.get("balances")
     if isinstance(rows, dict):
         rows = [rows]
@@ -112,9 +121,14 @@ def _usd_balance(payload: dict) -> tuple[float | None, float | None, str]:
         if "currentBalance" in payload:
             rows = [payload]
         else:
-            return 0.0, 0.0, "USD"
+            return 0.0, 0.0, None, "USD"
     chosen = next((row for row in rows if str(row.get("currency", "")).upper() == "USD"), rows[0])
-    return chosen.get("currentBalance"), chosen.get("buyingPower"), chosen.get("currency") or "USD"
+    return (
+        _number(chosen.get("currentBalance")),
+        _number(chosen.get("buyingPower")),
+        _number(chosen.get("assetNotional")),
+        chosen.get("currency") or "USD",
+    )
 
 
 @router.get("/balance")
@@ -152,17 +166,22 @@ async def get_balance(db: Session = Depends(get_db)):
         base["connection_error"] = "Could not reach Polymarket US"
         return base
 
-    current, buying_power, currency = _usd_balance(payload)
-    from app.services.position_marks import portfolio_value
+    current, buying_power, asset_notional, currency = _usd_balance(payload)
+    from app.services.position_marks import load_us_positions, portfolio_value, reported_account_value
 
-    shown = portfolio_value(buying_power)
+    marks = None
+    if asset_notional is None and current is not None:
+        loaded = load_us_positions()
+        if loaded is not None:
+            marks = portfolio_value(0.0, loaded)
+    shown, cash = reported_account_value(current, asset_notional, marks)
     if shown is None:
         shown = current
     base.update(
         {
             "connected": True,
             "balance": shown,
-            "available_funds": buying_power,
+            "available_funds": cash if cash is not None else buying_power,
             "currency": currency,
         }
     )

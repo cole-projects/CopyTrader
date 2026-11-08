@@ -64,7 +64,11 @@ class WalletParseTests(unittest.TestCase):
         self.assertTrue(is_copyable_sports_trade({"slug": "nba-nop-mem-2026-11-02"}))
         self.assertTrue(is_copyable_sports_trade({"slug": "nba-mil-bos-2026-11-04-spread-home-11pt5"}))
         self.assertTrue(is_copyable_sports_trade({"slug": "nfl-chi-sea-2026-11-03"}))
+        self.assertTrue(is_copyable_sports_trade({"slug": "aec-nba-atl-was-2026-11-04"}))
+        self.assertTrue(is_copyable_sports_trade({"slug": "aec-nba-mil-bos-2026-11-04-spread-home-11pt5"}))
+        self.assertTrue(is_copyable_sports_trade({"slug": "asc-nfl-chi-sea-2026-11-03"}))
         self.assertFalse(is_copyable_sports_trade({"slug": "nba-mia-lal-2026-11-02-total-237pt5"}))
+        self.assertFalse(is_copyable_sports_trade({"slug": "aec-nba-mia-lal-2026-11-02-total-237pt5"}))
         self.assertFalse(is_copyable_sports_trade({"slug": "will-san-antonio-spurs-win-the-2027-nba-finals"}))
         self.assertFalse(is_copyable_sports_trade({"slug": "will-the-fed-increase-interest-rates"}))
 

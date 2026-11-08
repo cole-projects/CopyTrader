@@ -1,7 +1,9 @@
+import asyncio
 import sys
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
@@ -10,13 +12,19 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
-from app.models.order import Position
+from app.models.order import Fill, Position
+from app.routers.positions import _open_positions_payload, portfolio_summary
 from app.services.position_marks import (
+    MANUAL_WALLET,
+    adopt_exchange_positions,
     display_title,
+    load_us_portfolio,
     mark_from_portfolio,
     outcome_mark,
     portfolio_value,
     refresh_open_marks,
+    reported_account_value,
+    sync_exchange_holdings,
 )
 
 
@@ -24,10 +32,35 @@ def money(value):
     return {"value": str(value), "currency": "USD"}
 
 
+class FakeBook:
+    def __init__(self, pages=None, by_slug=None, error=None, activities=None):
+        self.pages = list(pages or [])
+        self.by_slug = by_slug or {}
+        self.error = error
+        self.activities = activities or []
+        self.list_calls = 0
+        self.slug_calls = []
+
+    def get_positions(self, market_slug=None, cursor=None, slug=None):
+        if self.error:
+            raise self.error
+        key = market_slug or slug
+        if key:
+            self.slug_calls.append(key)
+            return {"positions": self.by_slug.get(key, {}), "eof": True}
+        self.list_calls += 1
+        if self.pages:
+            return self.pages.pop(0)
+        return {"positions": {}, "eof": True}
+
+    def get_activities(self, types=None, market_slug=None, cursor=None, limit=50):
+        return {"activities": self.activities, "eof": True}
+
+
 class PositionMarkTests(unittest.TestCase):
     def setUp(self):
         engine = create_engine("sqlite://")
-        Base.metadata.create_all(engine, tables=[Position.__table__])
+        Base.metadata.create_all(engine, tables=[Position.__table__, Fill.__table__])
         self.db = sessionmaker(bind=engine)()
 
     def add(self, pid, slug, outcome="Yes", qty=10.0, entry=0.40):
@@ -95,6 +128,107 @@ class PositionMarkTests(unittest.TestCase):
             68.66,
         )
 
+    def test_reported_balance_uses_polymarket_cash_and_position_value(self):
+        total, cash = reported_account_value(50.53, 18.13)
+        self.assertAlmostEqual(total, 68.66)
+        self.assertAlmostEqual(cash, 50.53)
+
+    def test_reported_balance_falls_back_to_position_marks(self):
+        total, cash = reported_account_value(50.53, None, 18.13)
+        self.assertAlmostEqual(total, 68.66)
+        self.assertAlmostEqual(cash, 50.53)
+
+    def test_manual_polymarket_trade_is_added(self):
+        added = adopt_exchange_positions(
+            self.db,
+            {
+                "aec-nba-den-ind-2026-11-07": {
+                    "netPositionDecimal": "13.0000",
+                    "cost": money(3.51),
+                    "cashValue": money(3.40),
+                    "marketMetadata": {
+                        "title": "Nuggets vs. Pacers",
+                        "outcome": "Pacers",
+                    },
+                    "updateTime": "2026-11-07T23:00:00Z",
+                }
+            },
+        )
+        self.assertEqual(added, 1)
+        row = self.db.query(Position).filter_by(status="OPEN").one()
+        self.assertEqual(row.source_trader_wallet, MANUAL_WALLET)
+        self.assertEqual(row.us_market_id, "aec-nba-den-ind-2026-11-07")
+        self.assertEqual(row.outcome, "Pacers")
+        self.assertTrue(row.is_live)
+        self.assertAlmostEqual(row.quantity_held, 13.0)
+        self.assertAlmostEqual(row.entry_cost_usd, 3.51)
+        fill = self.db.query(Fill).one()
+        self.assertEqual(fill.us_market_id, "aec-nba-den-ind-2026-11-07")
+        self.assertAlmostEqual(fill.quantity, 13.0)
+        self.assertAlmostEqual(fill.fill_amount_usd, 3.51)
+
+    def test_manual_trade_is_not_duplicated(self):
+        holdings = {
+            "m1": {
+                "netPositionDecimal": "10",
+                "cost": money(4),
+                "marketMetadata": {"outcome": "Yes"},
+            }
+        }
+        adopt_exchange_positions(self.db, holdings)
+        adopt_exchange_positions(self.db, holdings)
+        self.assertEqual(self.db.query(Position).filter_by(status="OPEN").count(), 1)
+
+    def test_copied_lot_grows_to_the_polymarket_holding(self):
+        row = self.add("copy", "m1", qty=5, entry=0.40)
+        adopt_exchange_positions(
+            self.db,
+            {
+                "m1": {
+                    "netPositionDecimal": "18",
+                    "cost": money(8.1),
+                    "marketMetadata": {"outcome": "Yes"},
+                }
+            },
+        )
+        self.db.refresh(row)
+        self.assertAlmostEqual(row.quantity_held, 18.0)
+        self.assertAlmostEqual(row.entry_cost_usd, 8.1)
+        self.assertEqual(self.db.query(Position).filter_by(status="OPEN").count(), 1)
+        fill = self.db.query(Fill).one()
+        self.assertAlmostEqual(fill.quantity, 13.0)
+
+    def test_manual_trade_counts_in_pnl_and_open_list(self):
+        adopt_exchange_positions(
+            self.db,
+            {
+                "aec-nba-den-ind-2026-11-07": {
+                    "netPositionDecimal": "13.0000",
+                    "cost": money(3.51),
+                    "cashValue": money(3.40),
+                    "marketMetadata": {
+                        "title": "Nuggets vs. Pacers",
+                        "outcome": "Pacers",
+                    },
+                }
+            },
+        )
+        self.db.commit()
+        row = self.db.query(Position).filter_by(status="OPEN").one()
+        with patch("app.routers.positions.refresh_open_marks", return_value={}), patch(
+            "app.routers.positions.labels_for_slugs", return_value={}
+        ):
+            summary = asyncio.run(portfolio_summary(self.db))
+            open_list = _open_positions_payload(self.db)
+        stats = summary["summary"]
+        self.assertEqual(stats["total_trades_executed"], 1)
+        self.assertEqual(stats["open_positions"], 1)
+        self.assertAlmostEqual(stats["total_pnl"], 3.40 - 3.51)
+        self.assertEqual(open_list["count"], 1)
+        self.assertEqual(open_list["positions"][0]["id"], row.id)
+        self.assertEqual(open_list["positions"][0]["trader_wallet"], MANUAL_WALLET)
+        self.assertAlmostEqual(open_list["positions"][0]["unrealized_pnl"], 3.40 - 3.51)
+
     def test_title_uses_event_and_outcome(self):
         self.assertEqual(
             display_title(
@@ -157,6 +291,114 @@ class PositionMarkTests(unittest.TestCase):
         self.db.refresh(p)
         self.assertAlmostEqual(p.current_price, 0.40)
         self.assertAlmostEqual(p.current_value_usd, 4.0)
+
+    def test_empty_page_without_eof_is_incomplete(self):
+        snapshot = load_us_portfolio(FakeBook(pages=[{"positions": {}}]))
+        self.assertIsNotNone(snapshot)
+        self.assertFalse(snapshot.complete)
+        self.assertEqual(snapshot.rows, {})
+
+    def test_eof_empty_book_is_complete(self):
+        snapshot = load_us_portfolio(FakeBook(pages=[{"positions": {}, "eof": True}]))
+        self.assertTrue(snapshot.complete)
+        self.assertEqual(snapshot.rows, {})
+
+    def test_truncated_book_is_incomplete(self):
+        pages = [
+            {"positions": {f"m{i}": {"netPositionDecimal": "1"}}, "nextCursor": "x"}
+            for i in range(5)
+        ]
+        snapshot = load_us_portfolio(FakeBook(pages=pages))
+        self.assertFalse(snapshot.complete)
+        self.assertIn("m0", snapshot.rows)
+
+    def test_failed_fetch_skips_adopt_and_close(self):
+        p = self.add("copy", "m1")
+        result = sync_exchange_holdings(
+            self.db, client=FakeBook(error=RuntimeError("down"))
+        )
+        self.assertEqual(result["status"], "fetch_failed")
+        self.assertEqual(result["adopted"], 0)
+        self.db.refresh(p)
+        self.assertEqual(p.status, "OPEN")
+        self.assertEqual(self.db.query(Fill).count(), 0)
+
+    def test_incomplete_empty_snapshot_does_not_wipe_open_lots(self):
+        p = self.add("copy", "m1")
+        result = sync_exchange_holdings(
+            self.db, client=FakeBook(pages=[{"positions": {}}])
+        )
+        self.assertEqual(result["status"], "incomplete")
+        self.db.refresh(p)
+        self.assertEqual(p.status, "OPEN")
+
+    def test_worker_sync_adopts_manual_fill(self):
+        holding = {
+            "aec-nba-den-ind-2026-11-07": {
+                "netPositionDecimal": "13.0000",
+                "cost": money(3.51),
+                "cashValue": money(3.40),
+                "marketMetadata": {"title": "Nuggets vs. Pacers", "outcome": "Pacers"},
+            }
+        }
+        result = sync_exchange_holdings(
+            self.db,
+            client=FakeBook(pages=[{"positions": holding, "eof": True}]),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["adopted"], 1)
+        row = self.db.query(Position).filter_by(status="OPEN").one()
+        self.assertEqual(row.source_trader_wallet, MANUAL_WALLET)
+        self.assertEqual(self.db.query(Fill).count(), 1)
+
+    def test_incomplete_snapshot_still_adopts_visible_manuals(self):
+        holding = {
+            "manual-1": {
+                "netPositionDecimal": "5",
+                "cost": money(2),
+                "marketMetadata": {"outcome": "Yes"},
+            }
+        }
+        copied = self.add("copy", "other-market")
+        result = sync_exchange_holdings(
+            self.db,
+            client=FakeBook(
+                pages=[{"positions": holding, "nextCursor": "more"}] * 5
+            ),
+        )
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["adopted"], 1)
+        self.db.refresh(copied)
+        self.assertEqual(copied.status, "OPEN")
+        self.assertEqual(
+            self.db.query(Position).filter_by(source_trader_wallet=MANUAL_WALLET).count(),
+            1,
+        )
+
+    def test_empty_complete_book_rechecks_before_closing(self):
+        p = self.add("copy", "m1", qty=10)
+        result = sync_exchange_holdings(
+            self.db,
+            client=FakeBook(
+                pages=[{"positions": {}, "eof": True}],
+                by_slug={"m1": {"m1": {"netPositionDecimal": "10"}}},
+            ),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.db.refresh(p)
+        self.assertEqual(p.status, "OPEN")
+
+    def test_empty_complete_book_closes_when_recheck_confirms_gone(self):
+        p = self.add("copy", "m1", qty=10)
+        p.current_price = 0.50
+        self.db.commit()
+        result = sync_exchange_holdings(
+            self.db,
+            client=FakeBook(pages=[{"positions": {}, "eof": True}], by_slug={}),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.db.refresh(p)
+        self.assertEqual(p.status, "CLOSED")
 
 
 if __name__ == "__main__":

@@ -15,8 +15,8 @@ from app.models.trader import TrackedTrader
 from app.services.paper_copy import copy_new_paper_trades
 from app.services.price_window import signal_age_seconds
 from app.services.wallet_activity import normalize_wallet
-from app.services.position_closer import close_positions, reconcile_settled_live_positions
-from app.services.position_marks import load_us_positions
+from app.services.position_closer import close_positions
+from app.services.position_marks import sync_exchange_holdings
 from monitor import SourceTradeMonitor
 from matcher import MarketMatcher
 from risk import RiskEngine
@@ -246,14 +246,16 @@ def main():
 
             db.expire_all()
             try:
-                held = load_us_positions()
-                if held is not None:
-                    for result in reconcile_settled_live_positions(db, held):
-                        pnl = result.get("pnl")
-                        extra = f" P&L ${pnl:.2f}" if pnl is not None else ""
-                        logger.info(f"  ✓ {result['status']} {result['market']}{extra}")
+                synced = sync_exchange_holdings(db)
+                adopted = synced.get("adopted") or 0
+                if adopted:
+                    logger.info(f"  ✓ adopted {adopted} manual Polymarket position(s)")
+                for result in synced.get("closed") or []:
+                    pnl = result.get("pnl")
+                    extra = f" P&L ${pnl:.2f}" if pnl is not None else ""
+                    logger.info(f"  ✓ {result['status']} {result['market']}{extra}")
             except Exception:
-                logger.warning("Could not reconcile settled US positions", exc_info=True)
+                logger.warning("Could not sync US holdings", exc_info=True)
             strategy = db.query(StrategySettings).filter_by(id="singleton").first()
             execution_mode = read_execution_mode()
             live_paused = strategy is None or bool(strategy.automation_paused)

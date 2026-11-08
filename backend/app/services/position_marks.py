@@ -3,19 +3,34 @@
 import logging
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import httpx
 from sqlalchemy.orm import Session
 
-from app.models.order import Position
+from app.models.order import Fill, Position
+
+# Trades placed on Polymarket, rather than copied from a watched wallet.
+MANUAL_WALLET = "polymarket"
 
 US_GATEWAY = "https://gateway.polymarket.us"
 CACHE_TTL_SECONDS = 3.0
+PORTFOLIO_PAGES = 5
 _QUOTE_CACHE: dict[str, tuple[float, dict]] = {}
-_PORTFOLIO = {"at": 0.0, "rows": None}
+_PORTFOLIO = {"at": 0.0, "rows": None, "complete": False}
 _CACHE_LOCK = threading.Lock()
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class UsPortfolio:
+    """US book snapshot. complete is False unless pagination finished with holdings or eof."""
+
+    rows: dict[str, dict]
+    complete: bool
 
 
 def _amount(value) -> float | None:
@@ -94,33 +109,54 @@ def _us_client():
     return PolymarketUSClient(key_id, secret)
 
 
-def load_us_positions(client=None) -> dict[str, dict]:
+def load_us_portfolio(client=None) -> UsPortfolio | None:
+    """Fetch the US book. None means the request failed; do not treat that as empty."""
+    use_cache = client is None
     now = time.monotonic()
-    with _CACHE_LOCK:
-        cached = _PORTFOLIO["rows"]
-        if cached is not None and now - _PORTFOLIO["at"] < CACHE_TTL_SECONDS:
-            return cached
+    if use_cache:
+        with _CACHE_LOCK:
+            cached = _PORTFOLIO["rows"]
+            if cached is not None and now - _PORTFOLIO["at"] < CACHE_TTL_SECONDS:
+                return UsPortfolio(cached, bool(_PORTFOLIO.get("complete")))
     client = client if client is not None else _us_client()
     if client is None:
         return None
     rows: dict[str, dict] = {}
     cursor = None
+    saw_eof = False
+    next_cursor = None
     try:
-        for _ in range(5):
+        for _ in range(PORTFOLIO_PAGES):
             payload = client.get_positions(cursor=cursor)
             chunk = payload.get("positions") or {}
             if isinstance(chunk, dict):
                 rows.update(chunk)
-            cursor = payload.get("nextCursor")
-            if payload.get("eof") is True or not cursor:
+            next_cursor = payload.get("nextCursor")
+            if payload.get("eof") is True:
+                saw_eof = True
+                next_cursor = None
                 break
+            if not next_cursor:
+                break
+            cursor = next_cursor
     except Exception:
         logger.warning("US portfolio marks failed", exc_info=True)
         return None
-    with _CACHE_LOCK:
-        _PORTFOLIO["at"] = time.monotonic()
-        _PORTFOLIO["rows"] = rows
-    return rows
+    # An empty page without eof can be a glitch; do not close lots from it.
+    complete = saw_eof or (bool(rows) and not next_cursor)
+    if use_cache:
+        with _CACHE_LOCK:
+            _PORTFOLIO["at"] = time.monotonic()
+            _PORTFOLIO["rows"] = rows
+            _PORTFOLIO["complete"] = complete
+    return UsPortfolio(rows, complete)
+
+
+def load_us_positions(client=None) -> dict[str, dict] | None:
+    snapshot = load_us_portfolio(client=client)
+    if snapshot is None:
+        return None
+    return snapshot.rows
 
 
 def _cached_market(slug: str) -> dict | None:
@@ -189,6 +225,270 @@ def portfolio_value(cash: float | None, us_positions: dict[str, dict] | None = N
     return cash + marked
 
 
+def reported_account_value(
+    cash: float | None,
+    asset_notional: float | None,
+    position_marks: float | None = None,
+) -> tuple[float | None, float | None]:
+    """Portfolio total and cash, using the figures Polymarket reports.
+
+    currentBalance is fiat cash and does not include securities.
+    assetNotional is Polymarket's own position value. Buying power already
+    includes collateral, so it is not the cash balance and must not have
+    position value added on top.
+    """
+    if cash is None:
+        return None, None
+    cash_value = float(cash)
+    if asset_notional is not None:
+        holdings = float(asset_notional)
+    elif position_marks is not None:
+        holdings = float(position_marks)
+    else:
+        return None, cash_value
+    return cash_value + holdings, cash_value
+
+
+def _net_quantity(entry: dict) -> float:
+    raw = entry.get("netPositionDecimal")
+    if raw in (None, ""):
+        raw = entry.get("netPosition")
+    try:
+        return float(raw or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _opened_at(entry: dict) -> datetime | None:
+    raw = entry.get("updateTime")
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _manual_id(db: Session, slug: str) -> str:
+    base = f"pm_{slug}"[:240]
+    row = db.query(Position).filter_by(id=base).first()
+    if row is None or row.status == "OPEN":
+        return base
+    return f"{base}_{int(time.time())}"[:250]
+
+
+def _add_manual_fill(
+    db: Session,
+    position_id: str,
+    slug: str,
+    outcome: str,
+    side: str,
+    quantity: float,
+    fill_price: float,
+    fill_amount_usd: float,
+    filled_at: datetime,
+) -> None:
+    db.add(
+        Fill(
+            id=f"manual_{position_id}_{uuid.uuid4().hex[:12]}"[:250],
+            order_request_id=f"manual_{position_id}",
+            us_market_id=slug,
+            outcome=outcome,
+            side=side,
+            quantity=quantity,
+            fill_price=fill_price,
+            fill_amount_usd=fill_amount_usd,
+            is_partial="no",
+            filled_at=filled_at,
+        )
+    )
+
+
+def _positions_for_slug(client, slug: str) -> dict:
+    try:
+        return client.get_positions(market_slug=slug)
+    except TypeError:
+        return client.get_positions(slug=slug)
+
+
+def _trusted_holdings(db: Session, client, rows: dict[str, dict]) -> dict[str, dict] | None:
+    """Refuse a blank book that would close every live lot unless each slug is rechecked."""
+    if rows:
+        return rows
+    open_live = db.query(Position).filter_by(status="OPEN", is_live=True).all()
+    if not open_live:
+        return rows
+    if client is None:
+        return None
+    confirmed: dict[str, dict] = {}
+    for position in open_live:
+        slug = position.us_market_id
+        if not slug:
+            continue
+        try:
+            payload = _positions_for_slug(client, slug)
+        except Exception:
+            logger.warning("US position recheck failed for %s", slug, exc_info=True)
+            return None
+        chunk = payload.get("positions") or {}
+        if isinstance(chunk, dict) and chunk:
+            confirmed.update(chunk)
+    return confirmed
+
+
+def adopt_exchange_positions(db: Session, us_positions: dict[str, dict] | None) -> int:
+    """Add Polymarket holdings that this app did not copy, and grow a copied lot when the account holds more."""
+    if not us_positions:
+        return 0
+    added = 0
+    changed = False
+    now = datetime.utcnow()
+    for slug, entry in us_positions.items():
+        if not slug or not isinstance(entry, dict):
+            continue
+        signed = _net_quantity(entry)
+        qty = abs(signed)
+        if qty <= 1e-6:
+            continue
+        meta = entry.get("marketMetadata") or {}
+        outcome = (meta.get("outcome") or "").strip() or ("No" if signed < 0 else "Yes")
+        cost = _amount(entry.get("cost"))
+        if cost is None:
+            cost = _amount(entry.get("cashValue")) or 0.0
+        entry_price = round(cost / qty, 4) if qty else 0.0
+        side = "BUY" if signed >= 0 else "SELL"
+        opened_at = _opened_at(entry) or now
+        existing = (
+            db.query(Position)
+            .filter_by(status="OPEN", is_live=True, us_market_id=slug)
+            .all()
+        )
+        if not existing:
+            position_id = _manual_id(db, slug)
+            db.add(
+                Position(
+                    id=position_id,
+                    source_trader_wallet=MANUAL_WALLET,
+                    us_market_id=slug,
+                    outcome=outcome,
+                    side=side,
+                    quantity_held=qty,
+                    entry_price=entry_price,
+                    current_price=entry_price,
+                    entry_cost_usd=cost,
+                    current_value_usd=_amount(entry.get("cashValue")) or cost,
+                    status="OPEN",
+                    is_live=True,
+                    opened_at=opened_at,
+                )
+            )
+            _add_manual_fill(
+                db,
+                position_id,
+                slug,
+                outcome,
+                side,
+                qty,
+                entry_price,
+                cost,
+                opened_at,
+            )
+            added += 1
+            changed = True
+            continue
+        if len(existing) != 1:
+            continue
+        row = existing[0]
+        held = row.quantity_held or 0
+        if qty > held + 1e-6:
+            extra_qty = qty - held
+            extra_cost = cost - (row.entry_cost_usd or 0)
+            extra_price = (
+                round(extra_cost / extra_qty, 4) if extra_qty and extra_cost > 0 else entry_price
+            )
+            _add_manual_fill(
+                db,
+                row.id,
+                slug,
+                outcome or row.outcome,
+                row.side or side,
+                extra_qty,
+                extra_price,
+                extra_cost if extra_cost > 0 else extra_qty * extra_price,
+                now,
+            )
+            row.quantity_held = qty
+            row.entry_cost_usd = cost
+            row.entry_price = entry_price
+            if outcome:
+                row.outcome = outcome
+            changed = True
+    if changed:
+        db.flush()
+    return added
+
+
+def sync_exchange_holdings(
+    db: Session,
+    client=None,
+    us_positions: dict[str, dict] | None = None,
+    complete: bool | None = None,
+) -> dict:
+    """Adopt manual US lots, then close lots that left a trusted complete snapshot."""
+    from app.services.position_closer import reconcile_settled_live_positions
+
+    if us_positions is None:
+        snapshot = load_us_portfolio(client=client)
+        if snapshot is None:
+            logger.warning("US holdings fetch failed; skipping adopt/reconcile")
+            return {"status": "fetch_failed", "adopted": 0, "closed": [], "complete": False}
+        us_positions = snapshot.rows
+        complete = snapshot.complete
+    elif complete is None:
+        complete = True
+    if client is None:
+        client = _us_client()
+
+    if not complete:
+        logger.warning("US holdings snapshot incomplete; adopting visible lots only")
+        adopted = adopt_exchange_positions(db, us_positions)
+        if adopted:
+            db.commit()
+        return {
+            "status": "incomplete",
+            "adopted": adopted,
+            "closed": [],
+            "complete": False,
+        }
+
+    trusted = _trusted_holdings(db, client, us_positions)
+    if trusted is None:
+        logger.warning("Could not confirm US holdings; not closing open lots")
+        adopted = adopt_exchange_positions(db, us_positions)
+        if adopted:
+            db.commit()
+        return {
+            "status": "unconfirmed",
+            "adopted": adopted,
+            "closed": [],
+            "complete": False,
+        }
+
+    adopted = adopt_exchange_positions(db, trusted)
+    closed = reconcile_settled_live_positions(db, trusted, client=client)
+    if adopted and not closed:
+        db.commit()
+    return {
+        "status": "ok",
+        "adopted": adopted,
+        "closed": closed,
+        "complete": True,
+    }
+
+
 def refresh_open_marks(
     db: Session,
     us_positions: dict[str, dict] | None = None,
@@ -197,18 +497,21 @@ def refresh_open_marks(
 ) -> dict[str, dict]:
     """Write live marks onto open positions. Returns id -> title and P&L."""
     fetched_live = False
+    snapshot_complete = False
     if us_positions is None:
-        loaded = load_us_positions(client=client)
+        loaded = load_us_portfolio(client=client)
         if loaded is None:
             us_positions = {}
         else:
-            us_positions = loaded
+            us_positions = loaded.rows
+            snapshot_complete = loaded.complete
             fetched_live = True
     if fetched_live:
-        from app.services.position_closer import reconcile_settled_live_positions
-
-        reconcile_settled_live_positions(
-            db, us_positions, client=client
+        sync_exchange_holdings(
+            db,
+            client=client,
+            us_positions=us_positions,
+            complete=snapshot_complete,
         )
     positions = db.query(Position).filter_by(status="OPEN").all()
     if not positions:

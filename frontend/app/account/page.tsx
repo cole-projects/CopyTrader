@@ -146,7 +146,7 @@ export default function AccountPage() {
   const liveTradingOn = balance?.live_trading === true;
 
   return (
-    <Page title="Account" subtitle="Positions copied onto Polymarket US">
+    <Page title="Account" subtitle="Your Polymarket US account, including trades placed there">
       {error && <Banner tone="bad">{error}</Banner>}
       {closeNotice && (
         <Banner tone="warn">
@@ -208,7 +208,7 @@ export default function AccountPage() {
           value={balance?.connected ? money(balance.balance) : "—"}
           hint={
             balance?.connected && balance.available_funds != null
-              ? `${money(balance.available_funds)} cash`
+              ? `${money(balance.available_funds)} cash on Polymarket`
               : "Polymarket US cash"
           }
         />
@@ -279,7 +279,7 @@ export default function AccountPage() {
         </div>
       </Card>
 
-      <Card title="Open positions" description="Prices refresh every 5 seconds from Polymarket US.">
+      <Card title="Open positions" description="Trades placed on Polymarket show up here. Prices refresh every 5 seconds.">
         {positions.length === 0 ? (
           <Empty>No open positions.</Empty>
         ) : (

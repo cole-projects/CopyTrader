@@ -103,11 +103,10 @@ def is_sports_trade(event: dict) -> bool:
 def is_copyable_sports_trade(event: dict) -> bool:
     """NBA/NFL full-game moneyline or spread — the same slice live copy will take."""
     slug = (event.get("slug") or "").casefold()
-    prefix = slug.split("-", 1)[0]
-    if prefix not in SPORTS_LEAGUES:
-        return False
     parts = re.split(r"[-_/]", slug)
-    if "total" in parts:
+    if not any(part in SPORTS_LEAGUES for part in parts):
+        return False
+    if "total" in parts or "finals" in parts:
         return False
     return True
 

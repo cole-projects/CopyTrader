@@ -146,8 +146,15 @@ async def get_exposure_summary(db: Session = Depends(get_db)):
     """Get current exposure across all positions and orders."""
     from app.models.order import Position, OrderRequest
 
-    # Current open positions
-    open_positions = db.query(Position).filter_by(status="OPEN").all()
+    # Copy exposure only. Trades placed directly on Polymarket are shown
+    # on the account, and they do not count against the copy cap.
+    from app.services.position_marks import MANUAL_WALLET
+
+    open_positions = (
+        db.query(Position)
+        .filter(Position.status == "OPEN", Position.source_trader_wallet != MANUAL_WALLET)
+        .all()
+    )
     position_value = sum(p.entry_cost_usd or 0 for p in open_positions)
     position_count = len(open_positions)
 
