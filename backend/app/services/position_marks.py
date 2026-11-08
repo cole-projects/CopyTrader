@@ -49,14 +49,17 @@ def _amount(value) -> float | None:
     return None
 
 
-def _is_no(outcome: str | None) -> bool:
-    return (outcome or "").strip().casefold() in {"no", "n"}
+def _is_no(outcome: str | None, slug: str | None = None) -> bool:
+    from app.services.position_closer import held_no_outcome
+
+    return held_no_outcome(outcome, slug)
 
 
 def outcome_mark(
     outcome: str | None,
     best_bid: float | None,
     best_ask: float | None,
+    slug: str | None = None,
 ) -> float | None:
     if best_bid is not None and best_ask is not None:
         yes = (best_bid + best_ask) / 2
@@ -66,7 +69,7 @@ def outcome_mark(
         yes = best_ask
     else:
         return None
-    price = (1 - yes) if _is_no(outcome) else yes
+    price = (1 - yes) if _is_no(outcome, slug) else yes
     if price < 0 or price > 1:
         return None
     return round(price, 4)
@@ -554,6 +557,7 @@ def refresh_open_marks(
                     position.outcome,
                     _amount(market.get("bestBidQuote")),
                     _amount(market.get("bestAskQuote")),
+                    slug,
                 )
                 if price is not None:
                     position.current_price = price

@@ -11,8 +11,43 @@ from app.models.order import Fill, Position
 FILL_TYPES = {"EXECUTION_TYPE_FILL", "EXECUTION_TYPE_PARTIAL_FILL"}
 
 
-def _is_no(outcome: str | None) -> bool:
-    return (outcome or "").strip().casefold() in {"no", "n"}
+def held_no_outcome(outcome: str | None, slug: str | None = None) -> bool:
+    """True when this lot is the No / plus-spread side of a US Yes-priced market."""
+    text = (outcome or "").strip().casefold()
+    if text in {"no", "n"}:
+        return True
+    if text in {"yes", "y"}:
+        return False
+    slug_l = (slug or "").casefold()
+    if text.startswith("+") and "-neg-" in slug_l:
+        return True
+    if text.startswith("-") and "-pos-" in slug_l:
+        return True
+    return False
+
+
+def _is_no(outcome: str | None, slug: str | None = None) -> bool:
+    return held_no_outcome(outcome, slug)
+
+
+def unwrap_resolution(payload: dict | None) -> dict:
+    if not payload:
+        return {}
+    nested = payload.get("positionResolution")
+    if isinstance(nested, dict) and (
+        nested.get("beforePosition") or nested.get("marketSlug") or nested.get("afterPosition")
+    ):
+        return nested
+    return payload
+
+
+def is_short_resolution(resolution: dict | None) -> bool:
+    payload = unwrap_resolution(resolution)
+    if "SHORT" in str(payload.get("side") or ""):
+        return True
+    before = payload.get("beforePosition") or {}
+    signed = _amount(before.get("netPositionDecimal") or before.get("netPosition"))
+    return signed is not None and signed < 0
 
 
 def _client():
@@ -145,7 +180,9 @@ def _close_all_local(db, positions, avg_yes, order_ref, label) -> list[dict]:
         if avg_yes is None:
             exit_price = p.current_price or p.entry_price or 0
         else:
-            exit_price = round(1 - avg_yes, 4) if _is_no(p.outcome) else avg_yes
+            exit_price = (
+                round(1 - avg_yes, 4) if _is_no(p.outcome, p.us_market_id) else avg_yes
+            )
         result = _mark_closed(db, p, exit_price, order_ref, now)
         result["status"] = label
         results.append(result)
@@ -186,22 +223,34 @@ def _us_qty(entry: dict | None) -> float:
 
 
 def exit_price_from_resolution(resolution: dict, quantity: float) -> float | None:
-    after = resolution.get("afterPosition") or {}
+    payload = unwrap_resolution(resolution)
+    after = payload.get("afterPosition") or {}
     if _us_qty(after) > 1e-6:
         return None
-    before = resolution.get("beforePosition") or {}
+    before = payload.get("beforePosition") or {}
     qty = _us_qty(before) or abs(quantity or 0)
-    payout = _amount(before.get("cashValue"))
+    cash = _amount(before.get("cashValue"))
+    realized = _amount(after.get("realized"))
+    if realized is None:
+        realized = _amount(before.get("realized"))
     if qty <= 0:
         return 0.0
-    if payout is None:
-        return 0.0
-    price = payout / qty
-    if price >= 0.8:
+    if cash is not None:
+        price = cash / qty
+        if price >= 0.8:
+            return 1.0
+        if price <= 0.2:
+            if realized is not None and realized > 1e-9:
+                return 1.0
+            if is_short_resolution(payload) and (realized is None or abs(realized) < 1e-9):
+                return None
+            return 0.0
+        return round(price, 4)
+    if realized is not None and realized > 1e-9:
         return 1.0
-    if price <= 0.2:
-        return 0.0
-    return round(price, 4)
+    if is_short_resolution(payload):
+        return None
+    return 0.0
 
 
 SELL_INTENTS = {"ORDER_INTENT_SELL_LONG", "ORDER_INTENT_SELL_SHORT"}
@@ -223,7 +272,7 @@ def load_resolutions(client, slugs: list[str]) -> dict[str, dict]:
     wanted = {slug for slug in slugs if slug}
     found: dict[str, dict] = {}
     for activity in _activities(client, "ACTIVITY_TYPE_POSITION_RESOLUTION"):
-        resolution = activity.get("positionResolution") or {}
+        resolution = unwrap_resolution(activity)
         slug = resolution.get("marketSlug")
         if slug in wanted and slug not in found:
             found[slug] = resolution
@@ -248,11 +297,11 @@ def is_exit_trade(trade: dict) -> bool:
     return action in SELL_ACTIONS or intent in SELL_INTENTS
 
 
-def outcome_exit_price(trade: dict, outcome: str | None) -> float | None:
+def outcome_exit_price(trade: dict, outcome: str | None, slug: str | None = None) -> float | None:
     yes_price = _amount(trade.get("price"))
     if yes_price is None:
         return None
-    if _is_no(outcome):
+    if held_no_outcome(outcome, slug):
         return round(1 - yes_price, 4)
     return round(yes_price, 4)
 
@@ -265,7 +314,7 @@ def load_exit_prices(client, slugs: list[str], outcome_by_slug: dict[str, str | 
         slug = trade.get("marketSlug")
         if slug not in wanted or slug in found or not is_exit_trade(trade):
             continue
-        price = outcome_exit_price(trade, outcome_by_slug.get(slug))
+        price = outcome_exit_price(trade, outcome_by_slug.get(slug), slug)
         if price is not None:
             found[slug] = price
     return found
@@ -342,6 +391,11 @@ def reconcile_settled_live_positions(
         if exit_price is None:
             exit_price = sells.get(position.us_market_id)
         if exit_price is None:
+            short = held_no_outcome(position.outcome, position.us_market_id) or is_short_resolution(
+                resolution
+            )
+            if short:
+                continue
             exit_price = position.current_price if position.current_price is not None else 0.0
         if us_qty <= 1e-6:
             label = "closed (settled)" if resolution else "closed (sold on Polymarket)"

@@ -18,6 +18,7 @@ from app.routers.account_actions import close_all_positions
 from app.services.position_closer import (
     close_positions,
     exit_price_from_resolution,
+    held_no_outcome,
     is_exit_trade,
     outcome_exit_price,
     reconcile_settled_live_positions,
@@ -254,6 +255,118 @@ class ClosePositionTests(unittest.TestCase):
         }
         self.assertEqual(exit_price_from_resolution(won, 8.62), 1.0)
         self.assertEqual(exit_price_from_resolution(lost, 9.25), 0.0)
+
+    def test_plus_spread_on_a_neg_slug_is_the_no_side(self):
+        slug = "asc-nba-hou-pho-2026-11-07-neg-7pt5"
+        self.assertTrue(held_no_outcome("+7.50", slug))
+        self.assertFalse(held_no_outcome("Rockets", "aec-nba-hou-pho-2026-11-07"))
+
+    def test_hou_spread_short_resolution_is_a_win(self):
+        wrapped = {
+            "type": "ACTIVITY_TYPE_POSITION_RESOLUTION",
+            "positionResolution": {
+                "marketSlug": "asc-nba-hou-pho-2026-11-07-neg-7pt5",
+                "side": "POSITION_RESOLUTION_SIDE_SHORT",
+                "beforePosition": {
+                    "netPositionDecimal": "-4.3900",
+                    "cashValue": {"value": "4.39", "currency": "USD"},
+                    "cost": {"value": "2.4845", "currency": "USD"},
+                    "realized": {"value": "0.0000", "currency": "USD"},
+                },
+                "afterPosition": {
+                    "netPositionDecimal": "0.0000",
+                    "cashValue": {"value": "0", "currency": "USD"},
+                    "realized": {"value": "1.9755", "currency": "USD"},
+                },
+            },
+        }
+        self.assertEqual(exit_price_from_resolution(wrapped, 4.39), 1.0)
+        self.assertEqual(
+            exit_price_from_resolution(wrapped["positionResolution"], 4.39),
+            1.0,
+        )
+
+    def test_short_resolution_with_empty_cash_waits_instead_of_booking_a_loss(self):
+        early = {
+            "side": "POSITION_RESOLUTION_SIDE_SHORT",
+            "beforePosition": {
+                "netPositionDecimal": "-4.3900",
+                "cashValue": {"value": "0", "currency": "USD"},
+                "realized": {"value": "0.0000", "currency": "USD"},
+            },
+            "afterPosition": {
+                "netPositionDecimal": "0.0000",
+                "cashValue": {"value": "0", "currency": "USD"},
+                "realized": {"value": "0.0000", "currency": "USD"},
+            },
+        }
+        self.assertIsNone(exit_price_from_resolution(early, 4.39))
+
+    def test_short_resolution_uses_positive_realized_when_cash_is_still_zero(self):
+        payload = {
+            "side": "POSITION_RESOLUTION_SIDE_SHORT",
+            "beforePosition": {
+                "netPositionDecimal": "-4.3900",
+                "cashValue": {"value": "0", "currency": "USD"},
+            },
+            "afterPosition": {
+                "netPositionDecimal": "0.0000",
+                "realized": {"value": "1.9755", "currency": "USD"},
+            },
+        }
+        self.assertEqual(exit_price_from_resolution(payload, 4.39), 1.0)
+
+    def test_plus_spread_short_does_not_close_at_the_yes_mark(self):
+        p = self.add(
+            "hou-spread",
+            live=True,
+            outcome="+7.50",
+            qty=4.39,
+            entry=0.5661,
+            slug="asc-nba-hou-pho-2026-11-07-neg-7pt5",
+        )
+        p.current_price = 0.0
+        p.entry_cost_usd = 2.485
+        self.db.commit()
+        results = reconcile_settled_live_positions(self.db, {}, client=FakeClient())
+        self.assertEqual(p.status, "OPEN")
+        self.assertEqual(results, [])
+
+    def test_plus_spread_short_closes_at_one_from_polymarket_payout(self):
+        p = self.add(
+            "hou-spread",
+            live=True,
+            outcome="+7.50",
+            qty=4.39,
+            entry=0.5661,
+            slug="asc-nba-hou-pho-2026-11-07-neg-7pt5",
+        )
+        p.current_price = 0.0
+        p.entry_cost_usd = 2.485
+        self.db.commit()
+        resolution = {
+            "type": "ACTIVITY_TYPE_POSITION_RESOLUTION",
+            "positionResolution": {
+                "marketSlug": "asc-nba-hou-pho-2026-11-07-neg-7pt5",
+                "side": "POSITION_RESOLUTION_SIDE_SHORT",
+                "beforePosition": {
+                    "netPositionDecimal": "-4.3900",
+                    "cashValue": {"value": "4.39", "currency": "USD"},
+                    "cost": {"value": "2.4845", "currency": "USD"},
+                },
+                "afterPosition": {
+                    "netPositionDecimal": "0.0000",
+                    "realized": {"value": "1.9755", "currency": "USD"},
+                },
+            },
+        }
+        results = reconcile_settled_live_positions(
+            self.db, {}, client=FakeClient(activities=[resolution])
+        )
+        self.assertEqual(results[0]["status"], "closed (settled)")
+        self.assertEqual(p.status, "CLOSED")
+        self.assertAlmostEqual(p.current_price, 1.0)
+        self.assertAlmostEqual(p.pnl_usd, 4.39 - 2.485)
 
     def test_close_all_positions_with_nothing_open(self):
         result = asyncio.run(close_all_positions(db=self.db))
