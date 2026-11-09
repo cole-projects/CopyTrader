@@ -1,8 +1,10 @@
-"""Replay a public wallet's closed sports trades with the same rules as live copy."""
+"""Replay a public wallet's closed sports trades with backtest-only copy settings."""
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -14,17 +16,29 @@ from sqlalchemy.orm import Session
 
 from app.models.paper_trading import PaperAccount
 from app.models.settings import StrategySettings
-from app.services.kelly import copy_stake, game_key
+from app.services.fees import net_exit_value
+from app.services.kelly import copy_stake, game_key, kelly_controls, one_bet_per_game
 from app.services.paper_marks import fetch_clob_market
-from app.services.price_window import price_too_expensive
+from app.services.price_window import buy_quote_from_match, price_too_expensive
 from app.services.wallet_activity import fetch_wallet_trades, last_fetch_stats, normalize_wallet
 from app.timefmt import iso_utc
 
 logger = logging.getLogger(__name__)
 _WORKER = Path(__file__).resolve().parents[3] / "worker"
 _CLOB = "https://clob.polymarket.com"
+_US_CLOB = "https://clob.polymarket.us"
+_US_GATEWAY = "https://gateway.polymarket.us"
 _HTTP = {"User-Agent": "CopyTrader/backtest"}
 _MATCHER = None
+
+
+class UsClobUnavailable(ValueError):
+    """US CLOB is unreachable. Mixed-host backtests are refused unless fallback is allowed."""
+
+
+def _allow_international_clob_fallback() -> bool:
+    raw = os.environ.get("ALLOW_INTERNATIONAL_CLOB_FALLBACK", "")
+    return raw.strip().strip('"').strip("'").lower() in {"1", "true", "yes", "on"}
 
 
 def _account(db: Session) -> PaperAccount:
@@ -125,11 +139,11 @@ def _intl_from_event(event: dict) -> dict | None:
     }
 
 
-def us_market_exists(event: dict) -> bool:
-    """True when live copy would find an identical US NBA/NFL contract, including settled games."""
+def match_us_market(event: dict) -> tuple[dict, str] | None:
+    """Identical US NBA/NFL contract live copy would buy, including settled games."""
     intl = _intl_from_event(event)
     if not intl:
-        return False
+        return None
     matcher = _sports_matcher()
     matcher._intl[intl["slug"]] = intl
     try:
@@ -140,57 +154,159 @@ def us_market_exists(event: dict) -> bool:
         )
     except Exception:
         logger.warning("Backtest US match failed", exc_info=True)
-        return False
-    return found is not None
-
-
-def _token_for_outcome(condition_id: str, outcome: str) -> str | None:
-    market = fetch_clob_market(condition_id)
+        return None
+    if not found:
+        return None
+    listed, outcome = found
+    quoted = _fetch_us_market(listed.get("slug") if isinstance(listed, dict) else None)
+    market = quoted or listed
     if not isinstance(market, dict):
         return None
-    wanted = (outcome or "").strip().casefold()
+    return market, outcome
+
+
+def us_market_exists(event: dict) -> bool:
+    """True when live copy would find an identical US NBA/NFL contract, including settled games."""
+    return match_us_market(event) is not None
+
+
+def _fetch_us_market(slug: str | None) -> dict | None:
+    cleaned = (slug or "").strip().strip("/")
+    if not cleaned or "/" in cleaned or ".." in cleaned:
+        return None
+    try:
+        response = httpx.get(
+            f"{_US_GATEWAY}/v1/market/slug/{cleaned}",
+            headers=_HTTP,
+            timeout=10.0,
+        )
+    except httpx.HTTPError:
+        return None
+    if response.status_code != 200:
+        return None
+    payload = response.json()
+    market = payload.get("market") if isinstance(payload, dict) else None
+    return market if isinstance(market, dict) else None
+
+
+def _token_id(value) -> str | None:
+    if isinstance(value, dict):
+        for key in ("token_id", "tokenId", "clobTokenId"):
+            text = str(value.get(key) or "").strip()
+            if text:
+                return text
+        return None
+    text = str(value or "").strip()
+    return text or None
+
+
+def _us_token_for_outcome(market: dict | None, us_outcome: str | None) -> str | None:
+    """CLOB token for the US Yes/No side live copy would buy. Not the international condition id."""
+    if not isinstance(market, dict):
+        return None
+    wanted = (us_outcome or "Yes").strip().casefold()
     for token in market.get("tokens") or []:
         if not isinstance(token, dict):
             continue
         if (token.get("outcome") or "").strip().casefold() == wanted:
-            return token.get("token_id")
+            found = _token_id(token)
+            if found:
+                return found
+    ids = market.get("clobTokenIds")
+    if isinstance(ids, str):
+        try:
+            ids = json.loads(ids)
+        except ValueError:
+            ids = []
+    if isinstance(ids, list) and ids:
+        outcomes = market.get("outcomes") or ["Yes", "No"]
+        if isinstance(outcomes, str):
+            try:
+                outcomes = json.loads(outcomes)
+            except ValueError:
+                outcomes = ["Yes", "No"]
+        for token, name in zip(ids, outcomes if isinstance(outcomes, list) else []):
+            if str(name or "").strip().casefold() == wanted:
+                found = _token_id(token)
+                if found:
+                    return found
+    for side in market.get("marketSides") or []:
+        if not isinstance(side, dict):
+            continue
+        name = "yes" if side.get("long") is True else "no"
+        if name == wanted:
+            found = _token_id(side)
+            if found:
+                return found
     return None
 
 
-def _price_history(token_id: str, start: int, end: int) -> list[dict]:
+def _token_for_outcome(condition_id: str, outcome: str) -> str | None:
+    """Tests patch this. Production fill uses _us_token_for_outcome on the US market."""
+    market = fetch_clob_market(condition_id)
+    return _us_token_for_outcome(market, outcome)
+
+
+def _fetch_prices_history(base: str, token_id: str, start: int, end: int) -> tuple[list[dict] | None, str | None]:
+    """Return (history, None) when the host answers 200, or (None, reason) on failure."""
+    params = {"market": token_id, "startTs": start, "endTs": end, "fidelity": 1}
     try:
         response = httpx.get(
-            f"{_CLOB}/prices-history",
-            params={"market": token_id, "startTs": start, "endTs": end, "fidelity": 1},
+            f"{base}/prices-history",
+            params=params,
             headers=_HTTP,
             timeout=15.0,
         )
-    except httpx.HTTPError:
-        return []
+    except httpx.HTTPError as exc:
+        return None, f"error ({exc})"
     if response.status_code != 200:
-        return []
+        return None, f"HTTP {response.status_code}"
     payload = response.json()
     rows = payload.get("history") if isinstance(payload, dict) else None
-    return [row for row in rows or [] if isinstance(row, dict)]
+    return [row for row in rows or [] if isinstance(row, dict)], None
 
 
-def fill_price_in_window(event: dict, max_cents: float, max_age: int) -> float | None:
-    """First executable print within max_age of his buy that is within max_cents. None = timeout."""
-    try:
-        source = float(event.get("price") or 0)
-    except (TypeError, ValueError):
-        return None
-    if source <= 0:
-        return None
-    start = _unix(event.get("source_timestamp"))
-    if start is None:
-        return source
-    token = _token_for_outcome(event.get("international_market_id") or "", event.get("outcome") or "")
-    if not token:
-        return source
-    history = _price_history(token, start - 30, start + int(max_age))
-    if not history:
-        return source
+def _price_history(
+    token_id: str,
+    start: int,
+    end: int,
+    allow_international_clob_fallback: bool | None = None,
+) -> list[dict]:
+    """US CLOB only. International host is used only when allow_international_clob_fallback is on."""
+    if allow_international_clob_fallback is None:
+        allow_international_clob_fallback = _allow_international_clob_fallback()
+    history, failure = _fetch_prices_history(_US_CLOB, token_id, start, end)
+    if failure is None:
+        return history
+    logger.error(
+        "US CLOB unavailable (%s): tried %s. Refusing a silent switch to %s. "
+        "Set allow_international_clob_fallback to use the international host.",
+        failure,
+        _US_CLOB,
+        _CLOB,
+    )
+    if not allow_international_clob_fallback:
+        raise UsClobUnavailable(
+            f"US CLOB is unreachable ({failure}) at {_US_CLOB}. "
+            f"Refusing to fall back to {_CLOB}. "
+            "Set allow_international_clob_fallback to run a mixed-host backtest."
+        )
+    logger.warning(
+        "allow_international_clob_fallback is on: using international CLOB %s after US CLOB %s failed (%s).",
+        _CLOB,
+        _US_CLOB,
+        failure,
+    )
+    intl, intl_failure = _fetch_prices_history(_CLOB, token_id, start, end)
+    if intl_failure is None:
+        return intl
+    logger.error("International CLOB also failed (%s) at %s.", intl_failure, _CLOB)
+    return []
+
+
+def _first_print_in_window(
+    history: list[dict], source: float, start: int, max_cents: float, max_age: int
+) -> float | None:
     at_open = None
     for point in history:
         try:
@@ -215,6 +331,44 @@ def fill_price_in_window(event: dict, max_cents: float, max_age: int) -> float |
             continue
         if not price_too_expensive("BUY", source, price, max_cents):
             return price
+    return None
+
+
+def fill_price_in_window(
+    event: dict,
+    max_cents: float,
+    max_age: int,
+    us_match: tuple[dict, str] | None = None,
+) -> float | None:
+    """First US executable print within max_age of his buy that is within max_cents. None = timeout."""
+    try:
+        source = float(event.get("price") or 0)
+    except (TypeError, ValueError):
+        return None
+    if source <= 0:
+        return None
+    start = _unix(event.get("source_timestamp"))
+    found = us_match if us_match is not None else match_us_market(event)
+    token = _us_token_for_outcome(found[0], found[1]) if found else None
+    if token is None and found is None:
+        token = _token_for_outcome(
+            event.get("international_market_id") or "", event.get("outcome") or ""
+        )
+    if start is None:
+        if found:
+            quote = buy_quote_from_match(found)
+            if quote is not None and not price_too_expensive("BUY", source, quote, max_cents):
+                return quote
+        return None
+    if token:
+        history = _price_history(token, start - 30, start + int(max_age))
+        picked = _first_print_in_window(history, source, start, max_cents, max_age)
+        if picked is not None:
+            return picked
+    if found:
+        quote = buy_quote_from_match(found)
+        if quote is not None and not price_too_expensive("BUY", source, quote, max_cents):
+            return quote
     return None
 
 
@@ -243,7 +397,7 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
 
     strategy = db.query(StrategySettings).filter_by(id="singleton").first()
     stake, max_exposure, max_cents, max_age = (
-        strategy.copy_limits(live=True) if strategy else (5.0, 50.0, 5.0, 120)
+        strategy.copy_limits(book="backtest") if strategy else (5.0, 50.0, 5.0, 180)
     )
     account = db.query(PaperAccount).filter_by(id="singleton").first()
     cash = (account.initial_balance if account else None) or 10000.0
@@ -287,7 +441,7 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
                 if key not in unopened:
                     skip("no_open_position")
                 continue
-            exit_value = lot.quantity * event["price"]
+            exit_value = net_exit_value(lot.quantity * event["price"])
             lot.current_price = event["price"]
             lot.current_value = exit_value
             lot.pnl = exit_value - lot.entry_cost
@@ -306,13 +460,26 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
         if key in by_market:
             skip("already_open")
             continue
+        if not us_market_exists(event):
+            skip("no_market_match")
+            unopened.add(key)
+            continue
+        found = match_us_market(event)
+        fill_price = fill_price_in_window(event, max_cents, max_age, us_match=found)
+        if fill_price is None:
+            skip("price_timeout")
+            unopened.add(key)
+            continue
         stake_now, kelly_skip = (
             copy_stake(
                 strategy,
                 event["price"],
                 market_id=event.get("slug") or event.get("international_market_id"),
                 db=db,
+                us_ask=fill_price,
+                max_price_diff_cents=max_cents,
                 source_wallet=cleaned,
+                book="backtest",
             )
             if strategy
             else (stake, None)
@@ -321,32 +488,22 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
             skip(kelly_skip.lower())
             unopened.add(key)
             continue
-        one_game = bool(
-            strategy
-            and (strategy.sizing_mode or "kelly").strip().lower() == "kelly"
-            and (True if strategy.kelly_one_bet_per_game is None else strategy.kelly_one_bet_per_game)
-        )
         this_game = game_key(event.get("slug"))
-        if one_game and this_game and any(game_key(lot.slug) == this_game for lot in by_market.values()):
+        if (
+            strategy
+            and one_bet_per_game(strategy, book="backtest")
+            and this_game
+            and any(game_key(lot.slug) == this_game for lot in by_market.values())
+        ):
             skip("kelly_same_game")
             unopened.add(key)
             continue
-        # Same rule as paper/live copy: skip if this stake would exceed max open exposure.
         if open_cost + stake_now > max_exposure + 1e-9:
             skip("max_exposure")
             unopened.add(key)
             continue
         if cash < stake_now:
             skip("insufficient_paper_cash")
-            unopened.add(key)
-            continue
-        if not us_market_exists(event):
-            skip("no_market_match")
-            unopened.add(key)
-            continue
-        fill_price = fill_price_in_window(event, max_cents, max_age)
-        if fill_price is None:
-            skip("price_timeout")
             unopened.add(key)
             continue
 
@@ -375,6 +532,17 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
 
     closed_lots.sort(key=lambda lot: lot.closed_at or lot.opened_at, reverse=True)
     trade_log = [_closed_row(lot) for lot in closed_lots]
+    sizing_mode, _, fraction, bankroll, _, _ = (
+        kelly_controls(strategy, book="backtest")
+        if strategy
+        else ("fixed", stake, None, None, "manual", 0.0)
+    )
+    copied_stakes = [lot.entry_cost for lot in closed_lots if lot.entry_cost]
+    actual_stake = (
+        sum(copied_stakes) / len(copied_stakes)
+        if copied_stakes
+        else (0.0 if sizing_mode == "kelly" else stake)
+    )
     return {
         "status": "ok",
         "wallet": cleaned,
@@ -390,11 +558,15 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
         "realized_pnl": realized,
         "unrealized_pnl": 0.0,
         "total_pnl": realized,
-        "stake_usd": stake,
+        "stake_usd": actual_stake,
+        "sizing_mode": sizing_mode,
+        "kelly_fraction": 0.25 if fraction is None else fraction,
+        "kelly_bankroll_usd": 50.0 if bankroll is None else bankroll,
         "max_exposure_usd": max_exposure,
         "max_price_difference_cents": max_cents,
         "max_signal_age_seconds": max_age,
-        "using_live_rules": True,
+        "using_live_rules": False,
+        "using_backtest_rules": True,
         "sports_only": sports_only,
         "scan": scan,
         "empty_reason": (

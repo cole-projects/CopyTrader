@@ -11,8 +11,12 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
+from app.models.adaptive import AdaptiveSportModel  # noqa: F401
 from app.models.paper_trading import PaperAccount
 from app.models.settings import StrategySettings
+from app.services.adaptive import seed_wallet_rates
+from app.services.fees import net_exit_value
+from app.services.kelly import kelly_stake_usd
 from app.services.paper_backtest import clear_paper_source, run_paper_backtest, set_paper_source
 from app.services.wallet_activity import (
     fetch_wallet_trades,
@@ -197,12 +201,20 @@ class PaperBacktestTests(unittest.TestCase):
                 max_signal_age_seconds=120,
                 paper_fixed_stake_usd=5.0,
                 paper_max_open_exposure_usd=50.0,
+                backtest_sizing_mode="fixed",
+                backtest_fixed_stake_usd=5.0,
+                backtest_max_open_exposure_usd=50.0,
+                backtest_max_price_difference_cents=5.0,
+                backtest_max_signal_age_seconds=120,
             )
         )
         self.db.add(PaperAccount(id="singleton", initial_balance=10000, current_balance=10000))
         self.db.commit()
         self.wallet = "0x1234567890abcdef1234567890abcdef12345678"
-        self.match_patch = patch("app.services.paper_backtest.us_market_exists", return_value=True)
+        self.match_patch = patch(
+            "app.services.paper_backtest.match_us_market",
+            return_value=({"slug": "us", "bestAskQuote": {"price": 0.5}}, "Yes"),
+        )
         self.px_patch = patch(
             "app.services.paper_backtest.fill_price_in_window",
             side_effect=lambda event, *args, **kwargs: event["price"],
@@ -298,10 +310,12 @@ class PaperBacktestTests(unittest.TestCase):
         self.assertTrue(result["sports_only"])
         self.assertEqual(result["stake_usd"], 5.0)
         self.assertEqual(result["max_exposure_usd"], 50.0)
+        self.assertTrue(result["using_backtest_rules"])
+        self.assertFalse(result["using_live_rules"])
         self.assertAlmostEqual(result["trade_log"][0]["spent"], 5.0)
         row = result["trade_log"][0]
         self.assertEqual(row["status"], "closed")
-        self.assertAlmostEqual(row["pnl"], 5.0)
+        self.assertAlmostEqual(row["pnl"], net_exit_value(10.0) - 5.0)
         self.assertEqual(row["title"], "Hawks vs Wizards")
 
     def test_scale_ins_count_as_one_unique_trade(self):
@@ -350,10 +364,10 @@ class PaperBacktestTests(unittest.TestCase):
         self.assertEqual(result["closed"], 1)
         self.assertEqual(result["unique_trades"], 1)
         self.assertEqual(result["skip_reasons"].get("already_open"), 1)
-        # $5 @ 0.10 sold at 0.40 → qty 50, pnl +15
-        self.assertAlmostEqual(result["realized_pnl"], 15.0)
+        # $5 @ 0.10 sold at 0.40 → qty 50, gross $20, then 2% taker fee
+        self.assertAlmostEqual(result["realized_pnl"], net_exit_value(20.0) - 5.0)
         self.assertEqual(len(result["trade_log"]), 1)
-        self.assertAlmostEqual(result["trade_log"][0]["pnl"], 15.0)
+        self.assertAlmostEqual(result["trade_log"][0]["pnl"], net_exit_value(20.0) - 5.0)
 
     def test_open_positions_are_left_out_of_backtest(self):
         trades = [
@@ -444,6 +458,8 @@ class PaperBacktestTests(unittest.TestCase):
         settings.max_open_exposure_usd = 10.0
         settings.paper_fixed_stake_usd = 5.0
         settings.paper_max_open_exposure_usd = 10.0
+        settings.backtest_fixed_stake_usd = 5.0
+        settings.backtest_max_open_exposure_usd = 10.0
         self.db.commit()
         trades = []
         for i in range(8):
@@ -466,6 +482,8 @@ class PaperBacktestTests(unittest.TestCase):
         settings.max_open_exposure_usd = 10.0
         settings.paper_fixed_stake_usd = 5.0
         settings.paper_max_open_exposure_usd = 10.0
+        settings.backtest_fixed_stake_usd = 5.0
+        settings.backtest_max_open_exposure_usd = 10.0
         self.db.commit()
         trades = []
         for i in range(8):
@@ -484,7 +502,9 @@ class PaperBacktestTests(unittest.TestCase):
 
     def test_backtest_skips_when_us_market_missing(self):
         self.match_patch.stop()
-        with patch("app.services.paper_backtest.us_market_exists", return_value=False):
+        with patch("app.services.paper_backtest.match_us_market", return_value=None), patch(
+            "app.services.paper_backtest.us_market_exists", return_value=False
+        ):
             trades = list(self._closed_game(0, datetime(2026, 10, 1, 0, 0, 0), datetime(2026, 10, 1, 2, 0, 0)))
             with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
                 result = run_paper_backtest(self.db, self.wallet)
@@ -502,18 +522,55 @@ class PaperBacktestTests(unittest.TestCase):
         self.assertEqual(result["skip_reasons"].get("price_timeout"), 1)
         self.px_patch.start()
 
-    def test_backtest_uses_live_stake_not_paper(self):
+    def test_backtest_uses_backtest_stake_not_live_or_paper(self):
         settings = self.db.query(StrategySettings).one()
         settings.fixed_stake_usd = 7.0
         settings.max_open_exposure_usd = 50.0
         settings.paper_fixed_stake_usd = 99.0
+        settings.backtest_fixed_stake_usd = 4.0
+        settings.backtest_max_open_exposure_usd = 40.0
         self.db.commit()
         trades = list(self._closed_game(0, datetime(2026, 10, 1, 0, 0, 0), datetime(2026, 10, 1, 2, 0, 0)))
         with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades):
             result = run_paper_backtest(self.db, self.wallet)
-        self.assertEqual(result["stake_usd"], 7.0)
-        self.assertTrue(result["using_live_rules"])
-        self.assertAlmostEqual(result["trade_log"][0]["spent"], 7.0)
+        self.assertEqual(result["stake_usd"], 4.0)
+        self.assertEqual(result["max_exposure_usd"], 40.0)
+        self.assertTrue(result["using_backtest_rules"])
+        self.assertFalse(result["using_live_rules"])
+        self.assertAlmostEqual(result["trade_log"][0]["spent"], 4.0)
+
+    def test_backtest_kelly_sizes_off_the_window_ask_from_the_backtest_book(self):
+        settings = self.db.query(StrategySettings).one()
+        settings.sizing_mode = "kelly"
+        settings.kelly_bankroll_usd = 15
+        settings.kelly_fraction = 0.25
+        settings.paper_sizing_mode = "kelly"
+        settings.paper_kelly_bankroll_usd = 400
+        settings.paper_kelly_fraction = 0.25
+        settings.backtest_sizing_mode = "kelly"
+        settings.backtest_kelly_bankroll_usd = 200
+        settings.backtest_kelly_fraction = 0.25
+        settings.backtest_kelly_probability_source = "manual"
+        settings.backtest_kelly_one_bet_per_game = True
+        settings.backtest_max_open_exposure_usd = 1000
+        self.db.commit()
+        seed_wallet_rates(self.db, self.wallet, 70, 70)
+        self.px_patch.stop()
+        trades = list(self._closed_game(0, datetime(2026, 10, 1, 0, 0, 0), datetime(2026, 10, 1, 2, 0, 0)))
+        trades[0]["price"] = 0.40
+        trades[0]["slug"] = "nba-atl-was-2026-11-04"
+        with patch("app.services.paper_backtest.fetch_wallet_trades", return_value=trades), patch(
+            "app.services.paper_backtest.fill_price_in_window", return_value=0.42
+        ):
+            result = run_paper_backtest(self.db, self.wallet)
+        expected = kelly_stake_usd(0.70, 0.42, 0.25, 200)
+        self.assertEqual(result["copied"], 1)
+        self.assertAlmostEqual(result["trade_log"][0]["spent"], expected)
+        self.assertAlmostEqual(result["stake_usd"], expected)
+        self.assertEqual(result["sizing_mode"], "kelly")
+        self.assertNotAlmostEqual(result["stake_usd"], kelly_stake_usd(0.70, 0.42, 0.25, 15))
+        self.assertNotAlmostEqual(result["stake_usd"], kelly_stake_usd(0.70, 0.42, 0.25, 400))
+        self.px_patch.start()
 
 
 class FillWindowTests(unittest.TestCase):
@@ -530,9 +587,9 @@ class FillWindowTests(unittest.TestCase):
 
         start = int(datetime(2026, 11, 4, 20, 0, 0, tzinfo=__import__("datetime").timezone.utc).timestamp())
         history = [{"t": start - 5, "p": 0.56}, {"t": start + 10, "p": 0.70}]
-        with patch("app.services.paper_backtest._token_for_outcome", return_value="tok"), patch(
-            "app.services.paper_backtest._price_history", return_value=history
-        ):
+        with patch("app.services.paper_backtest.match_us_market", return_value=None), patch(
+            "app.services.paper_backtest._token_for_outcome", return_value="tok"
+        ), patch("app.services.paper_backtest._price_history", return_value=history):
             self.assertAlmostEqual(fill_price_in_window(self.event(), 5, 120), 0.56)
 
     def test_waits_then_fills_when_price_comes_back(self):
@@ -540,9 +597,9 @@ class FillWindowTests(unittest.TestCase):
 
         start = int(datetime(2026, 11, 4, 20, 0, 0, tzinfo=__import__("datetime").timezone.utc).timestamp())
         history = [{"t": start, "p": 0.70}, {"t": start + 40, "p": 0.57}]
-        with patch("app.services.paper_backtest._token_for_outcome", return_value="tok"), patch(
-            "app.services.paper_backtest._price_history", return_value=history
-        ):
+        with patch("app.services.paper_backtest.match_us_market", return_value=None), patch(
+            "app.services.paper_backtest._token_for_outcome", return_value="tok"
+        ), patch("app.services.paper_backtest._price_history", return_value=history):
             self.assertAlmostEqual(fill_price_in_window(self.event(), 5, 120), 0.57)
 
     def test_timeouts_if_never_within_five_cents(self):
@@ -550,10 +607,91 @@ class FillWindowTests(unittest.TestCase):
 
         start = int(datetime(2026, 11, 4, 20, 0, 0, tzinfo=__import__("datetime").timezone.utc).timestamp())
         history = [{"t": start, "p": 0.80}, {"t": start + 90, "p": 0.75}]
-        with patch("app.services.paper_backtest._token_for_outcome", return_value="tok"), patch(
-            "app.services.paper_backtest._price_history", return_value=history
-        ):
+        with patch("app.services.paper_backtest.match_us_market", return_value=None), patch(
+            "app.services.paper_backtest._token_for_outcome", return_value="tok"
+        ), patch("app.services.paper_backtest._price_history", return_value=history):
             self.assertIsNone(fill_price_in_window(self.event(), 5, 120))
+
+    def test_uses_us_token_not_international_condition_id(self):
+        from app.services.paper_backtest import _us_token_for_outcome, fill_price_in_window
+
+        us_market = {
+            "slug": "aec-nba-atl-was-2026-11-04",
+            "tokens": [{"outcome": "Yes", "token_id": "us-yes-token"}],
+            "bestAskQuote": {"price": 0.56},
+        }
+        self.assertEqual(_us_token_for_outcome(us_market, "Yes"), "us-yes-token")
+        start = int(datetime(2026, 11, 4, 20, 0, 0, tzinfo=__import__("datetime").timezone.utc).timestamp())
+        history = [{"t": start - 5, "p": 0.55}]
+        with patch("app.services.paper_backtest._price_history", return_value=history) as history_fn:
+            price = fill_price_in_window(
+                self.event(),
+                5,
+                120,
+                us_match=(us_market, "Yes"),
+            )
+        self.assertAlmostEqual(price, 0.55)
+        history_fn.assert_called()
+        self.assertEqual(history_fn.call_args[0][0], "us-yes-token")
+
+
+class UsClobFallbackTests(unittest.TestCase):
+    def _response(self, status, history=None):
+        class _Resp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        return _Resp(status, {"history": history or []})
+
+    def test_us_404_fails_without_international_fallback(self):
+        from app.services.paper_backtest import UsClobUnavailable, _CLOB, _US_CLOB, _price_history
+
+        called = []
+
+        def fake_get(url, **kwargs):
+            called.append(url)
+            return self._response(404)
+
+        with patch("app.services.paper_backtest.httpx.get", side_effect=fake_get):
+            with self.assertLogs("app.services.paper_backtest", level="ERROR") as logs:
+                with self.assertRaises(UsClobUnavailable) as ctx:
+                    _price_history("tok", 1, 2, allow_international_clob_fallback=False)
+        self.assertEqual(len(called), 1)
+        self.assertIn(_US_CLOB, called[0])
+        self.assertNotIn(_CLOB, called[0])
+        message = str(ctx.exception)
+        self.assertIn(_US_CLOB, message)
+        self.assertIn(_CLOB, message)
+        logged = "\n".join(logs.output)
+        self.assertIn(_US_CLOB, logged)
+        self.assertIn(_CLOB, logged)
+
+    def test_flag_allows_international_fallback_with_loud_log(self):
+        from app.services.paper_backtest import _CLOB, _US_CLOB, _price_history
+
+        called = []
+        intl_row = {"t": 10, "p": 0.55}
+
+        def fake_get(url, **kwargs):
+            called.append(url)
+            if _US_CLOB in url:
+                return self._response(404)
+            return self._response(200, [intl_row])
+
+        with patch("app.services.paper_backtest.httpx.get", side_effect=fake_get):
+            with self.assertLogs("app.services.paper_backtest", level="WARNING") as logs:
+                history = _price_history("tok", 1, 2, allow_international_clob_fallback=True)
+        self.assertEqual(history, [intl_row])
+        self.assertTrue(any(_US_CLOB in url for url in called))
+        self.assertTrue(any(_CLOB in url for url in called))
+        logged = "\n".join(logs.output)
+        self.assertIn(_US_CLOB, logged)
+        self.assertIn(_CLOB, logged)
+        self.assertIn("allow_international_clob_fallback", logged)
 
 
 class FetchClosedUniqueTests(unittest.TestCase):

@@ -185,7 +185,7 @@ export default function PaperTradingPage() {
   const maxExposure = portfolio?.max_open_exposure_usd ?? settings?.paper_max_open_exposure_usd ?? 50;
 
   return (
-    <Page title="Paper" subtitle="Monitor incoming paper copies from Settings, or backtest a wallet’s past NBA/NFL trades at your paper size.">
+    <Page title="Paper" subtitle="Incoming paper copies use paper settings. The backtest uses its own knobs on Settings → Backtest and does not change live or paper.">
       {error && <Banner tone="bad">{error}</Banner>}
       {warning && <Banner tone="warn">{warning}</Banner>}
       {success && <Banner tone="ok">{success}</Banner>}
@@ -214,7 +214,7 @@ export default function PaperTradingPage() {
 
       <WalletBar
         title="Backtest a wallet"
-        description="Replay the last 50 unique closed NBA/NFL moneylines and spreads with live copy rules: live stake, live max open, first fill, US match, and the 5¢ / 120s wait. Overlapping games you could not have held are skipped. This does not change live or paper positions."
+        description="Replay the last 50 unique closed NBA/NFL moneylines and spreads with backtest Kelly size, backtest max open, first US ask in the window, and US match. Overlapping games you could not have held are skipped. This does not change live or paper positions."
         current={paperWallet || null}
         secondaryLabel="Backtest"
         secondaryBusyLabel="Replaying…"
@@ -238,7 +238,11 @@ export default function PaperTradingPage() {
           const pnl = result.total_pnl ?? result.realized_pnl;
           const timeoutSkips = result.skip_reasons?.price_timeout ?? 0;
           const matchSkips = result.skip_reasons?.no_market_match ?? 0;
-          const copiedLine = `Copied ${copied} of ${candidates} at live ${money(result.stake_usd)} / ${money(result.max_exposure_usd)} max open, ${result.max_price_difference_cents ?? 5}¢ / ${result.max_signal_age_seconds ?? 120}s: ${signedMoney(pnl)} P&L.`;
+          const sizeLabel =
+            (result.sizing_mode ?? "kelly") === "kelly"
+              ? `backtest Kelly${result.stake_usd ? ` ${money(result.stake_usd)}` : ""}`
+              : `backtest ${money(result.stake_usd)}`;
+          const copiedLine = `Copied ${copied} of ${candidates} at ${sizeLabel} / ${money(result.max_exposure_usd)} max open, ${result.max_price_difference_cents ?? 5}¢ / ${result.max_signal_age_seconds ?? 180}s: ${signedMoney(pnl)} P&L.`;
           const extra = [
             exposureSkips > 0 ? `${exposureSkips} skipped because too many were already open` : "",
             timeoutSkips > 0 ? `${timeoutSkips} never came back within the price window` : "",
@@ -261,7 +265,7 @@ export default function PaperTradingPage() {
       {backtest && (
         <Card
           title="Last backtest"
-          description={`Last ${backtest.candidates ?? backtest.scan?.closed_unique ?? 50} unique closed NBA/NFL trades, replayed with live stake, max open, US match, and the price window.`}
+          description={`Last ${backtest.candidates ?? backtest.scan?.closed_unique ?? 50} unique closed NBA/NFL trades, replayed with backtest size, max open, US match, and the US ask in the price window.`}
           action={
             <Button variant="ghost" onClick={() => void handleResetBacktest()}>
               Reset backtest
@@ -293,7 +297,7 @@ export default function PaperTradingPage() {
             </div>
           </div>
           <p className="mb-3 text-sm text-gray-500">
-            {backtest.copied} copied of {backtest.candidates ?? backtest.unique_trades ?? backtest.copied} unique closed trades at live {money(backtest.stake_usd)} / {money(backtest.max_exposure_usd)} max open
+            {backtest.copied} copied of {backtest.candidates ?? backtest.unique_trades ?? backtest.copied} unique closed trades at {(backtest.sizing_mode ?? "kelly") === "kelly" ? "backtest Kelly" : "backtest"} {money(backtest.stake_usd)} / {money(backtest.max_exposure_usd)} max open
             {backtest.max_price_difference_cents != null
               ? ` · ${backtest.max_price_difference_cents}¢ / ${backtest.max_signal_age_seconds ?? 120}s`
               : ""}

@@ -12,6 +12,7 @@ from app.models.order import Position
 from app.models.settings import StrategySettings
 from app.models.paper_trading import PaperAccount, PaperPosition
 from app.models.trader import TrackedTrader
+from app.services.fees import net_exit_value
 from app.services.paper_copy import copy_new_paper_trades
 from app.services.price_window import signal_age_seconds
 from app.services.wallet_activity import normalize_wallet
@@ -177,7 +178,7 @@ def handle_source_exit(db, event, wallet, us_market_id, execution_mode, outcome=
         account = db.query(PaperAccount).filter_by(id="singleton").first()
         price = float(event.get("price") or 0)
         for position in paper_held:
-            exit_value = (position.quantity or 0) * price
+            exit_value = net_exit_value((position.quantity or 0) * price)
             pnl = exit_value - (position.entry_cost or 0)
             position.current_price = price
             position.current_value = exit_value

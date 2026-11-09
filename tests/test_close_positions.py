@@ -101,7 +101,9 @@ class ClosePositionTests(unittest.TestCase):
         self.assertEqual(results[0]["status"], "closed")
         self.assertEqual(p.status, "CLOSED")
         self.assertAlmostEqual(p.current_price, 0.45)
-        self.assertAlmostEqual(p.pnl_usd, 0.5)
+        from app.services.fees import net_exit_value
+
+        self.assertAlmostEqual(p.pnl_usd, net_exit_value(10 * 0.45) - 4.0)
 
     def test_live_no_position_uses_complementary_price(self):
         p = self.add("live-no", live=True, outcome="No")
@@ -367,7 +369,9 @@ class ClosePositionTests(unittest.TestCase):
         self.assertEqual(results[0]["status"], "closed (settled)")
         self.assertEqual(p.status, "CLOSED")
         self.assertAlmostEqual(p.current_price, 1.0)
-        self.assertAlmostEqual(p.pnl_usd, 4.39 - 2.485)
+        from app.services.fees import net_exit_value
+
+        self.assertAlmostEqual(p.pnl_usd, net_exit_value(4.39 * 1.0) - 2.485)
 
     @patch("app.services.position_closer._client")
     def test_close_one_live_position_sells_only_that_market(self, mock_client):

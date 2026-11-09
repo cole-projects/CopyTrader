@@ -14,6 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from app.database import Base
 from app.models.paper_trading import PaperAccount, PaperPosition
 from app.routers.paper_trading import close_all_paper_positions, close_paper_position
+from app.services.fees import net_exit_value
 
 
 class PaperCloseTests(unittest.TestCase):
@@ -69,9 +70,11 @@ class PaperCloseTests(unittest.TestCase):
         self.add("lot", qty=20.0, entry=0.50, mark=0.55)
         result = asyncio.run(close_paper_position(position_id="lot", exit_price=0.55, db=self.db))
         account = self.db.query(PaperAccount).one()
-        self.assertAlmostEqual(result["pnl"], 1.0)
-        self.assertAlmostEqual(account.current_balance, 9990 + 11.0)
-        self.assertAlmostEqual(account.realized_pnl, 1.0)
+        expected_exit = net_exit_value(20.0 * 0.55)
+        expected_pnl = expected_exit - 10.0
+        self.assertAlmostEqual(result["pnl"], expected_pnl)
+        self.assertAlmostEqual(account.current_balance, 9990 + expected_exit)
+        self.assertAlmostEqual(account.realized_pnl, expected_pnl)
 
     def test_close_one_uses_current_mark_when_price_omitted(self):
         self.add("lot", qty=10.0, entry=0.40, mark=0.50)
@@ -79,7 +82,7 @@ class PaperCloseTests(unittest.TestCase):
             result = asyncio.run(close_paper_position(position_id="lot", exit_price=None, db=self.db))
         self.assertEqual(result["status"], "ok")
         self.assertAlmostEqual(result["exit_price"], 0.50)
-        self.assertAlmostEqual(result["pnl"], 1.0)
+        self.assertAlmostEqual(result["pnl"], net_exit_value(10.0 * 0.50) - 4.0)
 
     def test_close_missing_position_is_an_error(self):
         result = asyncio.run(close_paper_position(position_id="missing", exit_price=0.5, db=self.db))
@@ -92,8 +95,9 @@ class PaperCloseTests(unittest.TestCase):
         result = asyncio.run(close_all_paper_positions(db=self.db))
         account = self.db.query(PaperAccount).one()
         self.assertEqual(result["closed"], 2)
-        self.assertAlmostEqual(result["total_pnl"], 1.0)
-        self.assertAlmostEqual(account.current_balance, 9990 + 5.0 + 6.0)
+        proceeds = net_exit_value(10.0 * 0.50) + net_exit_value(10.0 * 0.60)
+        self.assertAlmostEqual(result["total_pnl"], proceeds - 10.0)
+        self.assertAlmostEqual(account.current_balance, 9990 + proceeds)
         self.assertEqual(self.db.query(PaperPosition).filter_by(status="OPEN").count(), 0)
 
 

@@ -230,6 +230,43 @@ class KellyCopyStakeTests(unittest.TestCase):
         self.assertIsNone(live_reason)
         self.assertAlmostEqual(live_stake, kelly_stake_usd(0.70, 0.40, 0.25, 15))
 
+    def test_backtest_kelly_uses_the_backtest_bankroll(self):
+        self._seed_other(70, 70)
+        settings = self._settings(
+            kelly_bankroll_usd=15,
+            paper_kelly_bankroll_usd=400,
+            paper_sizing_mode="kelly",
+            backtest_sizing_mode="kelly",
+            backtest_kelly_fraction=0.25,
+            backtest_kelly_bankroll_usd=200,
+            backtest_kelly_probability_source="manual",
+        )
+        stake, reason = copy_stake(
+            settings,
+            0.40,
+            market_id=NBA,
+            db=self.db,
+            source_wallet=OTHER,
+            us_ask=0.42,
+            book="backtest",
+        )
+        self.assertIsNone(reason)
+        self.assertAlmostEqual(stake, kelly_stake_usd(0.70, 0.42, 0.25, 200))
+        live_stake, _ = copy_stake(
+            settings, 0.40, market_id=NBA, db=self.db, source_wallet=OTHER, us_ask=0.42
+        )
+        paper_stake, _ = copy_stake(
+            settings,
+            0.40,
+            market_id=NBA,
+            db=self.db,
+            source_wallet=OTHER,
+            us_ask=0.42,
+            live=False,
+        )
+        self.assertAlmostEqual(live_stake, kelly_stake_usd(0.70, 0.42, 0.25, 15))
+        self.assertAlmostEqual(paper_stake, kelly_stake_usd(0.70, 0.42, 0.25, 400))
+
     def test_kelly_skips_when_the_ask_wipes_the_edge(self):
         stake, reason = copy_stake(
             self._settings(),

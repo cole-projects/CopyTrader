@@ -84,6 +84,16 @@ export interface StrategySettings {
   paper_kelly_probability_source?: string;
   paper_kelly_edge?: number;
   paper_kelly_one_bet_per_game?: boolean;
+  backtest_fixed_stake_usd?: number;
+  backtest_max_open_exposure_usd?: number;
+  backtest_max_price_difference_cents?: number;
+  backtest_max_signal_age_seconds?: number;
+  backtest_sizing_mode?: string;
+  backtest_kelly_fraction?: number;
+  backtest_kelly_bankroll_usd?: number;
+  backtest_kelly_probability_source?: string;
+  backtest_kelly_edge?: number;
+  backtest_kelly_one_bet_per_game?: boolean;
   paper_mode: boolean;
   live_trading_enabled: boolean;
   automation_paused: boolean;
@@ -243,10 +253,14 @@ export interface PaperBacktestResult {
   unrealized_pnl?: number;
   total_pnl?: number;
   stake_usd: number;
+  sizing_mode?: string;
+  kelly_fraction?: number;
+  kelly_bankroll_usd?: number;
   max_exposure_usd?: number;
   max_price_difference_cents?: number;
   max_signal_age_seconds?: number;
   using_live_rules?: boolean;
+  using_backtest_rules?: boolean;
   sports_only?: boolean;
   scan?: {
     pages?: number;

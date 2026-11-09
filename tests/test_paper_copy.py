@@ -12,6 +12,7 @@ from app.database import Base
 from app.models.paper_trading import PaperAccount, PaperOrder, PaperPosition
 from app.models.settings import StrategySettings
 from app.services.adaptive import seed_wallet_rates
+from app.services.fees import net_exit_value
 from app.services.kelly import kelly_stake_usd
 from app.services.paper_copy import copy_new_paper_trades
 
@@ -69,12 +70,17 @@ class PaperCopyTests(unittest.TestCase):
         strategy.max_open_exposure_usd = 15.0
         strategy.paper_fixed_stake_usd = 10.0
         strategy.paper_max_open_exposure_usd = 25.0
+        strategy.backtest_fixed_stake_usd = 8.0
+        strategy.backtest_max_open_exposure_usd = 80.0
         live_stake, live_exp, _, _ = strategy.copy_limits(live=True)
         paper_stake, paper_exp, _, _ = strategy.copy_limits(live=False)
+        backtest_stake, backtest_exp, _, _ = strategy.copy_limits(book="backtest")
         self.assertEqual(live_stake, 3.0)
         self.assertEqual(live_exp, 15.0)
         self.assertEqual(paper_stake, 10.0)
         self.assertEqual(paper_exp, 25.0)
+        self.assertEqual(backtest_stake, 8.0)
+        self.assertEqual(backtest_exp, 80.0)
 
     def test_paused_does_not_copy(self):
         self.db.query(StrategySettings).one().paper_automation_paused = True
@@ -155,7 +161,12 @@ class PaperCopyTests(unittest.TestCase):
         pos = self.db.query(PaperPosition).one()
         self.assertEqual(pos.status, "CLOSED")
         account = self.db.query(PaperAccount).one()
-        self.assertGreater(account.realized_pnl, 0)
+        gross = (pos.quantity or 0) * 1.0
+        expected_exit = net_exit_value(gross)
+        expected_pnl = expected_exit - (pos.entry_cost or 0)
+        self.assertAlmostEqual(pos.current_value, expected_exit)
+        self.assertAlmostEqual(account.realized_pnl, expected_pnl)
+        self.assertAlmostEqual(account.current_balance, 1000 - (pos.entry_cost or 0) + expected_exit)
 
     def test_waits_for_us_price_to_return_within_tolerance(self):
         settings = self.db.query(StrategySettings).one()

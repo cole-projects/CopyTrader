@@ -8,6 +8,7 @@ from app.database import get_db
 from app.models.paper_trading import PaperPosition, PaperOrder, PaperAccount
 from app.models.settings import StrategySettings
 from app.services.adaptive import rates_for_wallet, seed_wallet_rates
+from app.services.fees import net_exit_value
 from app.services.clear_history import in_scoreboard
 from app.services.paper_backtest import clear_paper_source, run_paper_backtest, set_paper_source
 from app.services.paper_copy import copy_new_paper_trades
@@ -231,7 +232,7 @@ def _close_one_paper_position(
 ) -> dict:
     """Mark one paper lot closed and return proceeds. Open subtracted cost, so close credits exit value."""
     price = exit_price if exit_price is not None else (position.current_price or position.entry_price or 0.0)
-    exit_value = (position.quantity or 0.0) * price
+    exit_value = net_exit_value((position.quantity or 0.0) * price)
     pnl = exit_value - (position.entry_cost or 0.0)
     position.current_price = price
     position.current_value = exit_value

@@ -107,9 +107,9 @@ export default function SettingsPage() {
   const [savingPaperWallet, setSavingPaperWallet] = useState(false);
   const [removingPaperWallet, setRemovingPaperWallet] = useState(false);
   const [removingTrader, setRemovingTrader] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"live" | "paper">("live");
+  const [activeTab, setActiveTab] = useState<"live" | "paper" | "backtest">("live");
 
-  const switchTab = (tab: "live" | "paper") => {
+  const switchTab = (tab: "live" | "paper" | "backtest") => {
     setActiveTab(tab);
     const url = new URL(window.location.href);
     url.searchParams.set("tab", tab);
@@ -118,7 +118,7 @@ export default function SettingsPage() {
 
   useEffect(() => {
     const tab = new URLSearchParams(window.location.search).get("tab");
-    if (tab === "paper" || tab === "live") setActiveTab(tab);
+    if (tab === "paper" || tab === "live" || tab === "backtest") setActiveTab(tab);
     setTraderWinRates(loadTraderWinRates());
 
     const load = async () => {
@@ -326,6 +326,33 @@ export default function SettingsPage() {
     }
   };
 
+  const handleSaveBacktest = async () => {
+    if (!settings) return;
+    setSaving(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await updateStrategySettings({
+        backtest_fixed_stake_usd: settings.backtest_fixed_stake_usd ?? 5,
+        backtest_max_open_exposure_usd: settings.backtest_max_open_exposure_usd ?? 50,
+        backtest_max_price_difference_cents: settings.backtest_max_price_difference_cents ?? 5,
+        backtest_max_signal_age_seconds: settings.backtest_max_signal_age_seconds ?? 180,
+        backtest_sizing_mode: settings.backtest_sizing_mode ?? "kelly",
+        backtest_kelly_fraction: settings.backtest_kelly_fraction ?? 0.25,
+        backtest_kelly_bankroll_usd: settings.backtest_kelly_bankroll_usd ?? 50,
+        backtest_kelly_probability_source: settings.backtest_kelly_probability_source ?? "manual",
+        backtest_kelly_edge: settings.backtest_kelly_edge ?? 0.3,
+        backtest_kelly_one_bet_per_game: settings.backtest_kelly_one_bet_per_game ?? true,
+      });
+      setSuccess("Backtest settings saved");
+      setTimeout(() => setSuccess(null), 3000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save settings");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   if (loading) {
     return (
       <Page title="Settings">
@@ -343,7 +370,7 @@ export default function SettingsPage() {
   }
 
   return (
-    <Page title="Settings" subtitle="Wallets to watch, plus separate live and paper limits">
+    <Page title="Settings" subtitle="Wallets to watch, plus separate live, paper, and backtest limits">
       {error && <Banner tone="bad">{error}</Banner>}
       {success && <Banner tone="ok">{success}</Banner>}
 
@@ -365,6 +392,15 @@ export default function SettingsPage() {
           }`}
         >
           Paper trading
+        </button>
+        <button
+          type="button"
+          onClick={() => switchTab("backtest")}
+          className={`rounded-md px-3 py-1.5 text-sm font-medium ${
+            activeTab === "backtest" ? "bg-white text-gray-900 shadow-sm" : "text-gray-600 hover:text-gray-900"
+          }`}
+        >
+          Backtest
         </button>
       </div>
 
@@ -850,6 +886,148 @@ export default function SettingsPage() {
             <div className="mt-6">
               <Button onClick={handleSavePaper} disabled={saving}>
                 {saving ? "Saving…" : "Save paper settings"}
+              </Button>
+            </div>
+          </Card>
+        </>
+      )}
+
+      {activeTab === "backtest" && (
+        <>
+          <Card
+            title="Backtest copy size"
+            description="Only the Paper page replay uses these knobs. Saving them does not change live or paper copies that are running."
+          >
+            <div className="divide-y divide-gray-100">
+              <Field label="Stake per trade" hint="Simulated dollars on each replayed copy when backtest Kelly is off">
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max="100000"
+                  value={settings.backtest_fixed_stake_usd ?? 5}
+                  onChange={(e) => handleChange("backtest_fixed_stake_usd", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Max open exposure" hint="Cap across overlapping replayed copies. Separate from live and paper.">
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  max="100000"
+                  value={settings.backtest_max_open_exposure_usd ?? 50}
+                  onChange={(e) => handleChange("backtest_max_open_exposure_usd", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Max price difference" hint="US ask can be this many cents above his fill. If it is worse, wait until max signal age.">
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="10"
+                  value={settings.backtest_max_price_difference_cents ?? 5}
+                  onChange={(e) => handleChange("backtest_max_price_difference_cents", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Max signal age" hint="Seconds from his buy for the US price to come back within the difference. Then skip.">
+                <input
+                  type="number"
+                  step="1"
+                  min="15"
+                  max="600"
+                  value={settings.backtest_max_signal_age_seconds ?? 180}
+                  onChange={(e) => handleChange("backtest_max_signal_age_seconds", parseInt(e.target.value, 10))}
+                  className={inputClass}
+                />
+              </Field>
+            </div>
+          </Card>
+
+          <Card
+            title="Backtest Kelly size"
+            description="On by default. Each replayed copy spends a fraction of the backtest bankroll at the US ask in the window, using that wallet's adaptive NBA/NFL rate. Independent of live $70 and of paper."
+          >
+            <div className="divide-y divide-gray-100">
+              <label className="flex items-start gap-3 py-3">
+                <input
+                  type="checkbox"
+                  checked={(settings.backtest_sizing_mode ?? "kelly") === "kelly"}
+                  onChange={(e) => handleChange("backtest_sizing_mode", e.target.checked ? "kelly" : "fixed")}
+                  className="mt-1"
+                />
+                <span>
+                  <span className="block text-sm font-medium text-gray-900">Use fractional Kelly</span>
+                  <span className="text-sm text-gray-500">
+                    On by default. Off uses the flat backtest stake.
+                  </span>
+                </span>
+              </label>
+              <Field label="Kelly bankroll" hint="Dollars backtest Kelly sizes against. Independent of live and paper, and of max open exposure.">
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  max="100000"
+                  value={settings.backtest_kelly_bankroll_usd ?? 50}
+                  onChange={(e) => handleChange("backtest_kelly_bankroll_usd", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Kelly fraction" hint="1 is full Kelly. 0.25 is quarter Kelly.">
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.05"
+                  max="1"
+                  value={settings.backtest_kelly_fraction ?? 0.25}
+                  onChange={(e) => handleChange("backtest_kelly_fraction", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Probability source" hint="Manual uses that wallet's seeded NBA or NFL rate. His fill plus edge adds that edge to the price.">
+                <select
+                  value={settings.backtest_kelly_probability_source ?? "manual"}
+                  onChange={(e) => handleChange("backtest_kelly_probability_source", e.target.value)}
+                  className={`${inputClass} w-auto min-w-[12rem]`}
+                >
+                  <option value="manual">Manual probability</option>
+                  <option value="market_plus_edge">His fill plus edge</option>
+                </select>
+              </Field>
+              {(settings.backtest_kelly_probability_source ?? "manual") === "market_plus_edge" ? (
+                <Field label="Edge over his fill" hint="Added to his fill to get p. 0.30 at a 40¢ fill is 70%.">
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    max="0.5"
+                    value={settings.backtest_kelly_edge ?? 0.3}
+                    onChange={(e) => handleChange("backtest_kelly_edge", parseFloat(e.target.value))}
+                    className={inputClass}
+                  />
+                </Field>
+              ) : null}
+              <label className="flex items-start gap-3 py-3">
+                <input
+                  type="checkbox"
+                  checked={settings.backtest_kelly_one_bet_per_game ?? true}
+                  onChange={(e) => handleChange("backtest_kelly_one_bet_per_game", e.target.checked)}
+                  className="mt-1"
+                />
+                <span>
+                  <span className="block text-sm font-medium text-gray-900">One Kelly bet per game</span>
+                  <span className="text-sm text-gray-500">
+                    Moneyline and spreads on the same NBA or NFL game share one backtest stake. Extra fills are skipped.
+                  </span>
+                </span>
+              </label>
+            </div>
+            <div className="mt-6">
+              <Button onClick={handleSaveBacktest} disabled={saving}>
+                {saving ? "Saving…" : "Save backtest settings"}
               </Button>
             </div>
           </Card>

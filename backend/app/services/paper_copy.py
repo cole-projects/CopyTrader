@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.models.paper_trading import PaperAccount, PaperOrder, PaperPosition
 from app.models.settings import StrategySettings
 from app.models.trader import TraderCursor
+from app.services.fees import net_exit_value
 from app.services.kelly import copy_stake, one_bet_per_game, same_game_already_open
 from app.services.price_window import buy_quote_from_match, price_too_expensive, signal_age_seconds
 from app.services.wallet_activity import (
@@ -178,7 +179,7 @@ def _close_paper_lot(db: Session, event: dict, account: PaperAccount) -> int:
     price = float(event.get("price") or 0)
     closed = 0
     for position in held:
-        exit_value = (position.quantity or 0) * price
+        exit_value = net_exit_value((position.quantity or 0) * price)
         pnl = exit_value - (position.entry_cost or 0)
         position.current_price = price
         position.current_value = exit_value

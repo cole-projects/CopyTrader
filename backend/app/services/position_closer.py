@@ -7,6 +7,7 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 
 from app.models.order import Fill, Position
+from app.services.fees import net_exit_value
 
 FILL_TYPES = {"EXECUTION_TYPE_FILL", "EXECUTION_TYPE_PARTIAL_FILL"}
 
@@ -93,7 +94,7 @@ def _remaining(client, slug: str) -> float | None:
 
 
 def _mark_closed(db: Session, position: Position, exit_price: float, order_ref: str, now: datetime) -> dict:
-    exit_value = (position.quantity_held or 0) * exit_price
+    exit_value = net_exit_value((position.quantity_held or 0) * exit_price)
     pnl = exit_value - (position.entry_cost_usd or 0)
     db.add(
         Fill(

@@ -1,4 +1,4 @@
-"""Fractional Kelly stake for live copy. The formula is fixed; knobs live on settings."""
+"""Fractional Kelly stake. The formula is fixed; live, paper, and backtest knobs stay apart."""
 
 from __future__ import annotations
 
@@ -100,51 +100,95 @@ def resolve_probability(
     return current_probability(db, sport, source_wallet)
 
 
-def _tolerance_cents(strategy, override: float | None, live: bool = True) -> float:
+def resolve_book(live: bool = True, book: str | None = None) -> str:
+    """live, paper, or backtest. Unknown book falls back to the live/paper flag."""
+    text = (book or "").strip().lower()
+    if text in ("live", "paper", "backtest"):
+        return text
+    return "live" if live else "paper"
+
+
+_BOOK_FIELDS = {
+    "live": {
+        "mode": "sizing_mode",
+        "stake": "fixed_stake_usd",
+        "stake_default": 3.0,
+        "fraction": "kelly_fraction",
+        "bankroll": "kelly_bankroll_usd",
+        "bankroll_default": 15.0,
+        "source": "kelly_probability_source",
+        "edge": "kelly_edge",
+        "one_bet": "kelly_one_bet_per_game",
+        "cents": "max_price_difference_cents",
+        "cents_default": 2.0,
+    },
+    "paper": {
+        "mode": "paper_sizing_mode",
+        "stake": "paper_fixed_stake_usd",
+        "stake_default": 5.0,
+        "fraction": "paper_kelly_fraction",
+        "bankroll": "paper_kelly_bankroll_usd",
+        "bankroll_default": 50.0,
+        "source": "paper_kelly_probability_source",
+        "edge": "paper_kelly_edge",
+        "one_bet": "paper_kelly_one_bet_per_game",
+        "cents": "paper_max_price_difference_cents",
+        "cents_default": 5.0,
+    },
+    "backtest": {
+        "mode": "backtest_sizing_mode",
+        "stake": "backtest_fixed_stake_usd",
+        "stake_default": 5.0,
+        "fraction": "backtest_kelly_fraction",
+        "bankroll": "backtest_kelly_bankroll_usd",
+        "bankroll_default": 50.0,
+        "source": "backtest_kelly_probability_source",
+        "edge": "backtest_kelly_edge",
+        "one_bet": "backtest_kelly_one_bet_per_game",
+        "cents": "backtest_max_price_difference_cents",
+        "cents_default": 5.0,
+    },
+}
+
+
+def _tolerance_cents(
+    strategy, override: float | None, live: bool = True, book: str | None = None
+) -> float:
     if override is not None:
         try:
             return float(override)
         except (TypeError, ValueError):
             pass
+    resolved = resolve_book(live, book)
     try:
-        return float(strategy.copy_limits(live=live)[2])
+        return float(strategy.copy_limits(live=live, book=resolved)[2])
     except Exception:
-        fallback = "max_price_difference_cents" if live else "paper_max_price_difference_cents"
-        return float(getattr(strategy, fallback, None) or (2.0 if live else 5.0))
+        fields = _BOOK_FIELDS[resolved]
+        return float(getattr(strategy, fields["cents"], None) or fields["cents_default"])
 
 
-def kelly_controls(strategy, live: bool) -> tuple[str, float, float | None, float | None, str, float]:
+def kelly_controls(
+    strategy, live: bool = True, book: str | None = None
+) -> tuple[str, float, float | None, float | None, str, float]:
     """Sizing mode, flat stake, fraction, bankroll, probability source, and edge."""
-    if live:
-        edge = getattr(strategy, "kelly_edge", None)
-        return (
-            (getattr(strategy, "sizing_mode", None) or "kelly").strip().lower(),
-            float(getattr(strategy, "fixed_stake_usd", None) or 3.0),
-            getattr(strategy, "kelly_fraction", None),
-            getattr(strategy, "kelly_bankroll_usd", None),
-            (getattr(strategy, "kelly_probability_source", None) or "manual").strip().lower(),
-            float(0.30 if edge is None else edge),
-        )
-    edge = getattr(strategy, "paper_kelly_edge", None)
+    fields = _BOOK_FIELDS[resolve_book(live, book)]
+    edge = getattr(strategy, fields["edge"], None)
     return (
-        (getattr(strategy, "paper_sizing_mode", None) or "kelly").strip().lower(),
-        float(getattr(strategy, "paper_fixed_stake_usd", None) or 5.0),
-        getattr(strategy, "paper_kelly_fraction", None),
-        getattr(strategy, "paper_kelly_bankroll_usd", None),
-        (getattr(strategy, "paper_kelly_probability_source", None) or "manual").strip().lower(),
+        (getattr(strategy, fields["mode"], None) or "kelly").strip().lower(),
+        float(getattr(strategy, fields["stake"], None) or fields["stake_default"]),
+        getattr(strategy, fields["fraction"], None),
+        getattr(strategy, fields["bankroll"], None),
+        (getattr(strategy, fields["source"], None) or "manual").strip().lower(),
         float(0.30 if edge is None else edge),
     )
 
 
-def one_bet_per_game(strategy, live: bool = True) -> bool:
-    mode = kelly_controls(strategy, live)[0]
+def one_bet_per_game(strategy, live: bool = True, book: str | None = None) -> bool:
+    resolved = resolve_book(live, book)
+    mode = kelly_controls(strategy, live=live, book=resolved)[0]
     if mode != "kelly":
         return False
-    flag = getattr(
-        strategy,
-        "kelly_one_bet_per_game" if live else "paper_kelly_one_bet_per_game",
-        None,
-    )
+    flag = getattr(strategy, _BOOK_FIELDS[resolved]["one_bet"], None)
     return True if flag is None else bool(flag)
 
 
@@ -182,15 +226,23 @@ def copy_stake(
     max_price_diff_cents: float | None = None,
     source_wallet: str | None = None,
     live: bool = True,
+    book: str | None = None,
 ) -> tuple[float, str | None]:
     """Dollar stake for this copy. Reason is set when Kelly says skip.
 
-    Live and paper each keep their own fraction, bankroll, and probability knobs.
+    Live, paper, and backtest each keep their own fraction, bankroll, and probability knobs.
     """
-    mode, fallback, fraction, bankroll, source, edge = kelly_controls(strategy, live)
+    resolved = resolve_book(live, book)
+    mode, fallback, fraction, bankroll, source, edge = kelly_controls(
+        strategy, live=live, book=resolved
+    )
     if mode != "kelly":
         return fallback, None
-    pi, skip = kelly_pi(market_price, us_ask, _tolerance_cents(strategy, max_price_diff_cents, live))
+    pi, skip = kelly_pi(
+        market_price,
+        us_ask,
+        _tolerance_cents(strategy, max_price_diff_cents, live=live, book=resolved),
+    )
     if skip:
         return 0.0, skip
     if pi is None:
@@ -210,7 +262,7 @@ def copy_stake(
         probability,
         pi,
         0.25 if fraction is None else fraction,
-        (15.0 if live else 50.0) if bankroll is None else bankroll,
+        _BOOK_FIELDS[resolved]["bankroll_default"] if bankroll is None else bankroll,
     )
     if stake <= 0:
         return 0.0, "KELLY_NO_EDGE"
