@@ -9,6 +9,7 @@ import {
   getPendingOrders,
   getStrategySettings,
   getClosedPositions,
+  closePosition,
   closeAllPositions,
   pauseAutomation,
   resumeAutomation,
@@ -23,6 +24,7 @@ import {
 } from "@/lib/api";
 import Link from "next/link";
 import { ClosedPositionsCard } from "../components/closed-positions";
+import { OpenPositionsCard } from "../components/open-positions";
 import { PnlCalendar } from "../components/pnl-calendar";
 import { inScoreboard } from "../lib/scoreboard";
 import { Banner, Button, Card, Empty, Page, Stat, money, signedMoney, pnlClass } from "../components/ui";
@@ -93,6 +95,19 @@ export default function AccountPage() {
     const interval = setInterval(fetchData, 5000);
     return () => clearInterval(interval);
   }, []);
+
+  const handleCloseOne = async (position: Position) => {
+    try {
+      const result = await closePosition(position.id, position.current_price);
+      setOkNotice(
+        `Closed ${position.title || position.market} for ${signedMoney(result.pnl)} P&L`
+      );
+      setError(null);
+      await fetchData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to close position");
+    }
+  };
 
   const handleCloseAll = async () => {
     try {
@@ -280,45 +295,13 @@ export default function AccountPage() {
         </div>
       </Card>
 
-      <Card title="Open positions" description="Trades placed on Polymarket show up here. Prices refresh every 5 seconds.">
-        {positions.length === 0 ? (
-          <Empty>No open positions.</Empty>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-gray-100 text-left text-gray-500">
-                  <th className="pb-3 pr-4 font-medium">Market</th>
-                  <th className="pb-3 pr-4 font-medium">Side</th>
-                  <th className="pb-3 pr-4 text-right font-medium">Qty</th>
-                  <th className="pb-3 pr-4 text-right font-medium">Spent</th>
-                  <th className="pb-3 pr-4 text-right font-medium">Entry</th>
-                  <th className="pb-3 pr-4 text-right font-medium">Current</th>
-                  <th className="pb-3 text-right font-medium">P&L</th>
-                </tr>
-              </thead>
-              <tbody>
-                {positions.map((pos) => (
-                  <tr key={pos.id} className="border-b border-gray-100 last:border-0">
-                    <td className="py-3 pr-4">
-                      <p className="font-medium text-gray-900">{pos.title || pos.market}</p>
-                      <p className="text-xs text-gray-500">{pos.outcome}</p>
-                    </td>
-                    <td className="py-3 pr-4 text-gray-700">{pos.side}</td>
-                    <td className="py-3 pr-4 text-right tabular-nums">{pos.quantity.toFixed(2)}</td>
-                    <td className="py-3 pr-4 text-right tabular-nums">{money(pos.entry_cost)}</td>
-                    <td className="py-3 pr-4 text-right tabular-nums">{money(pos.entry_price, 4)}</td>
-                    <td className="py-3 pr-4 text-right tabular-nums">{money(pos.current_price, 4)}</td>
-                    <td className={`py-3 text-right tabular-nums font-medium ${pnlClass(pos.unrealized_pnl)}`}>
-                      {signedMoney(pos.unrealized_pnl)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
+      <OpenPositionsCard
+        positions={positions}
+        mode="live"
+        description="Trades placed on Polymarket show up here. Prices refresh every 5 seconds. Close sells that market on Polymarket US."
+        empty="No open positions."
+        onClose={handleCloseOne}
+      />
 
       <ClosedPositionsCard
         trades={history.filter((trade) => inScoreboard(trade.closed_at || trade.opened_at))}

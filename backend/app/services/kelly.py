@@ -67,14 +67,25 @@ def resolve_probability(
     market_id: str | None = None,
     db: Session | None = None,
     source_wallet: str | None = None,
+    probability_source: str | None = None,
+    edge: float | None = None,
 ) -> float | None:
     """Win rate p for Kelly. Manual uses that wallet's seeded NBA or NFL rate, not 54%."""
-    source = (getattr(strategy, "kelly_probability_source", None) or "manual").strip().lower()
+    if probability_source is None:
+        source = (getattr(strategy, "kelly_probability_source", None) or "manual").strip().lower()
+    else:
+        source = (probability_source or "manual").strip().lower()
     if source == "market_plus_edge":
-        try:
-            edge = float(getattr(strategy, "kelly_edge", None) or 0)
-        except (TypeError, ValueError):
-            edge = 0.0
+        if edge is None:
+            try:
+                edge = float(getattr(strategy, "kelly_edge", None) or 0)
+            except (TypeError, ValueError):
+                edge = 0.0
+        else:
+            try:
+                edge = float(edge)
+            except (TypeError, ValueError):
+                edge = 0.0
         try:
             return clip_probability(float(market_price) + edge)
         except (TypeError, ValueError):
@@ -89,16 +100,52 @@ def resolve_probability(
     return current_probability(db, sport, source_wallet)
 
 
-def _tolerance_cents(strategy, override: float | None) -> float:
+def _tolerance_cents(strategy, override: float | None, live: bool = True) -> float:
     if override is not None:
         try:
             return float(override)
         except (TypeError, ValueError):
             pass
     try:
-        return float(strategy.copy_limits(live=True)[2])
+        return float(strategy.copy_limits(live=live)[2])
     except Exception:
-        return float(getattr(strategy, "max_price_difference_cents", None) or 2.0)
+        fallback = "max_price_difference_cents" if live else "paper_max_price_difference_cents"
+        return float(getattr(strategy, fallback, None) or (2.0 if live else 5.0))
+
+
+def kelly_controls(strategy, live: bool) -> tuple[str, float, float | None, float | None, str, float]:
+    """Sizing mode, flat stake, fraction, bankroll, probability source, and edge."""
+    if live:
+        edge = getattr(strategy, "kelly_edge", None)
+        return (
+            (getattr(strategy, "sizing_mode", None) or "kelly").strip().lower(),
+            float(getattr(strategy, "fixed_stake_usd", None) or 3.0),
+            getattr(strategy, "kelly_fraction", None),
+            getattr(strategy, "kelly_bankroll_usd", None),
+            (getattr(strategy, "kelly_probability_source", None) or "manual").strip().lower(),
+            float(0.30 if edge is None else edge),
+        )
+    edge = getattr(strategy, "paper_kelly_edge", None)
+    return (
+        (getattr(strategy, "paper_sizing_mode", None) or "kelly").strip().lower(),
+        float(getattr(strategy, "paper_fixed_stake_usd", None) or 5.0),
+        getattr(strategy, "paper_kelly_fraction", None),
+        getattr(strategy, "paper_kelly_bankroll_usd", None),
+        (getattr(strategy, "paper_kelly_probability_source", None) or "manual").strip().lower(),
+        float(0.30 if edge is None else edge),
+    )
+
+
+def one_bet_per_game(strategy, live: bool = True) -> bool:
+    mode = kelly_controls(strategy, live)[0]
+    if mode != "kelly":
+        return False
+    flag = getattr(
+        strategy,
+        "kelly_one_bet_per_game" if live else "paper_kelly_one_bet_per_game",
+        None,
+    )
+    return True if flag is None else bool(flag)
 
 
 def kelly_pi(
@@ -134,40 +181,52 @@ def copy_stake(
     us_ask: float | None = None,
     max_price_diff_cents: float | None = None,
     source_wallet: str | None = None,
+    live: bool = True,
 ) -> tuple[float, str | None]:
-    """Dollar stake for this copy. Reason is set when Kelly says skip."""
-    fallback = float(getattr(strategy, "fixed_stake_usd", None) or 3.0)
-    mode = (getattr(strategy, "sizing_mode", None) or "kelly").strip().lower()
+    """Dollar stake for this copy. Reason is set when Kelly says skip.
+
+    Live and paper each keep their own fraction, bankroll, and probability knobs.
+    """
+    mode, fallback, fraction, bankroll, source, edge = kelly_controls(strategy, live)
     if mode != "kelly":
         return fallback, None
-    pi, skip = kelly_pi(market_price, us_ask, _tolerance_cents(strategy, max_price_diff_cents))
+    pi, skip = kelly_pi(market_price, us_ask, _tolerance_cents(strategy, max_price_diff_cents, live))
     if skip:
         return 0.0, skip
     if pi is None:
         return 0.0, "KELLY_NO_EDGE"
     probability = resolve_probability(
-        strategy, pi, market_id=market_id, db=db, source_wallet=source_wallet
+        strategy,
+        pi,
+        market_id=market_id,
+        db=db,
+        source_wallet=source_wallet,
+        probability_source=source,
+        edge=edge,
     )
     if probability is None:
         return 0.0, "KELLY_NO_RATE"
-    fraction = getattr(strategy, "kelly_fraction", None)
-    bankroll = getattr(strategy, "kelly_bankroll_usd", None)
     stake = kelly_stake_usd(
         probability,
         pi,
         0.25 if fraction is None else fraction,
-        15.0 if bankroll is None else bankroll,
+        (15.0 if live else 50.0) if bankroll is None else bankroll,
     )
     if stake <= 0:
         return 0.0, "KELLY_NO_EDGE"
     return stake, None
 
 
-def same_game_already_open(db: Session, us_market_id: str | None) -> bool:
-    """True when an open live lot is already on this NBA/NFL game."""
+def same_game_already_open(db: Session, us_market_id: str | None, paper: bool = False) -> bool:
+    """True when an open lot in this book is already on this NBA/NFL game."""
     key = game_key(us_market_id)
     if not key:
         return False
+    if paper:
+        from app.models.paper_trading import PaperPosition
+
+        rows = db.query(PaperPosition).filter_by(status="OPEN").all()
+        return any(game_key(row.slug or row.market) == key for row in rows)
     from app.models.order import Position
 
     for row in db.query(Position).filter_by(status="OPEN", is_live=True).all():

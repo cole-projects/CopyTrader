@@ -15,6 +15,7 @@ from app.adapters.polymarket_us import PolymarketUSError
 from app.database import Base
 from app.models.order import Fill, Position
 from app.routers.account_actions import close_all_positions
+from app.routers.positions import close_position
 from app.services.position_closer import (
     close_positions,
     exit_price_from_resolution,
@@ -367,6 +368,26 @@ class ClosePositionTests(unittest.TestCase):
         self.assertEqual(p.status, "CLOSED")
         self.assertAlmostEqual(p.current_price, 1.0)
         self.assertAlmostEqual(p.pnl_usd, 4.39 - 2.485)
+
+    @patch("app.services.position_closer._client")
+    def test_close_one_live_position_sells_only_that_market(self, mock_client):
+        client = FakeClient({"id": "ex-1", "executions": [fill(10, 0.45)]}, remaining=0)
+        mock_client.return_value = client
+        self.add("keep", live=True, slug="m2")
+        self.add("close-me", live=True, slug="m1")
+        result = asyncio.run(close_position(position_id="close-me", current_price=None, db=self.db))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(client.closed, ["m1"])
+        self.assertEqual(self.db.query(Position).filter_by(id="close-me").one().status, "CLOSED")
+        self.assertEqual(self.db.query(Position).filter_by(id="keep").one().status, "OPEN")
+
+    def test_close_one_paper_row_does_not_touch_others(self):
+        self.add("keep", live=False, slug="p2")
+        self.add("close-me", live=False, slug="p1")
+        result = asyncio.run(close_position(position_id="close-me", current_price=0.50, db=self.db))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(self.db.query(Position).filter_by(id="close-me").one().status, "CLOSED")
+        self.assertEqual(self.db.query(Position).filter_by(id="keep").one().status, "OPEN")
 
     def test_close_all_positions_with_nothing_open(self):
         result = asyncio.run(close_all_positions(db=self.db))

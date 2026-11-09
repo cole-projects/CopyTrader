@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.models.paper_trading import PaperAccount, PaperOrder, PaperPosition
 from app.models.settings import StrategySettings
 from app.models.trader import TraderCursor
+from app.services.kelly import copy_stake, one_bet_per_game, same_game_already_open
 from app.services.price_window import buy_quote_from_match, price_too_expensive, signal_age_seconds
 from app.services.wallet_activity import (
     DATA_API,
@@ -251,10 +252,24 @@ def _park_price_wait(db: Session, event: dict, account: PaperAccount, stake: flo
     )
 
 
+def _paper_stake(db: Session, strategy: StrategySettings, event: dict, us_price, max_cents: float):
+    """Paper Kelly stake at this US ask. Flat paper stake when Kelly is off."""
+    return copy_stake(
+        strategy,
+        event.get("price"),
+        market_id=event.get("slug") or event.get("international_market_id"),
+        db=db,
+        us_ask=us_price,
+        max_price_diff_cents=max_cents,
+        source_wallet=event.get("source_trader_wallet"),
+        live=False,
+    )
+
+
 def _retry_price_waits(
     db: Session,
     account: PaperAccount,
-    stake: float,
+    strategy: StrategySettings,
     max_exposure: float,
     max_age: int,
     max_cents: float,
@@ -296,7 +311,6 @@ def _retry_price_waits(
         us_price = buy_quote_from_match(found)
         if _should_wait(order.limit_price, us_price, max_cents):
             continue
-        event["price"] = us_price
         existing = (
             db.query(PaperPosition).filter_by(status="OPEN", condition_id=cid, outcome=outcome).first()
         )
@@ -304,9 +318,22 @@ def _retry_price_waits(
             order.status = "CANCELLED"
             skipped += 1
             continue
+        stake, skip = _paper_stake(db, strategy, event, us_price, max_cents)
+        if skip == "PRICE_TOLERANCE" or stake <= 0:
+            if skip and skip != "PRICE_TOLERANCE":
+                order.status = "CANCELLED"
+                skipped += 1
+                logger.info("Paper copy skipped: %s (%s)", skip, order.market)
+            continue
+        if one_bet_per_game(strategy, live=False) and same_game_already_open(db, event.get("slug"), paper=True):
+            order.status = "CANCELLED"
+            skipped += 1
+            logger.info("Paper copy skipped: KELLY_SAME_GAME (%s)", order.market)
+            continue
         open_cost = sum(pos.entry_cost or 0 for pos in db.query(PaperPosition).filter_by(status="OPEN").all())
         if open_cost + stake > max_exposure + 1e-9:
             continue
+        event["price"] = us_price
         if _open_paper_lot(db, event, account, stake):
             order.status = "FILLED"
             order.filled_at = datetime.utcnow()
@@ -339,7 +366,7 @@ def copy_new_paper_trades(
         wallet = normalize_wallet(account.test_wallet if account else None)
         if not account or not wallet:
             return {"copied": 0, "closed": 0, "skipped": 0, "reason": "no_wallet"}
-        stake, max_exposure, max_cents, max_age = strategy.copy_limits(live=False)
+        _, max_exposure, max_cents, max_age = strategy.copy_limits(live=False)
         try:
             incoming = events if events is not None else poll_new_source_trades(db, wallet)
         except httpx.HTTPError as exc:
@@ -350,7 +377,7 @@ def copy_new_paper_trades(
         skipped = 0
         match_fn = match or _sports_match
         waited, wait_skipped = _retry_price_waits(
-            db, account, stake, max_exposure, max_age, max_cents, match_fn
+            db, account, strategy, max_exposure, max_age, max_cents, match_fn
         )
         copied += waited
         skipped += wait_skipped
@@ -372,13 +399,6 @@ def copy_new_paper_trades(
             if existing:
                 skipped += 1
                 continue
-            open_cost = sum(
-                pos.entry_cost or 0
-                for pos in db.query(PaperPosition).filter_by(status="OPEN").all()
-            )
-            if open_cost + stake > max_exposure + 1e-9:
-                skipped += 1
-                continue
             if signal_age_seconds(event.get("source_timestamp")) > max_age:
                 skipped += 1
                 continue
@@ -393,7 +413,28 @@ def copy_new_paper_trades(
                 continue
             us_price = buy_quote_from_match(found)
             if _should_wait(event.get("price"), us_price, max_cents):
-                _park_price_wait(db, event, account, stake)
+                _park_price_wait(db, event, account, 0)
+                continue
+            stake, skip = _paper_stake(db, strategy, event, us_price, max_cents)
+            if skip or stake <= 0:
+                if skip == "PRICE_TOLERANCE":
+                    _park_price_wait(db, event, account, 0)
+                else:
+                    skipped += 1
+                    logger.info("Paper copy skipped: %s (%s)", skip or "KELLY_NO_EDGE", event.get("title") or cid)
+                continue
+            if one_bet_per_game(strategy, live=False) and same_game_already_open(
+                db, event.get("slug"), paper=True
+            ):
+                skipped += 1
+                logger.info("Paper copy skipped: KELLY_SAME_GAME (%s)", event.get("title") or cid)
+                continue
+            open_cost = sum(
+                pos.entry_cost or 0
+                for pos in db.query(PaperPosition).filter_by(status="OPEN").all()
+            )
+            if open_cost + stake > max_exposure + 1e-9:
+                skipped += 1
                 continue
             fill_event = dict(event)
             fill_event["price"] = us_price

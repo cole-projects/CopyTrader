@@ -6,7 +6,7 @@ from app.models.settings import StrategySettings
 from app.models.order import Position
 from app.models.paper_trading import PaperOrder, PaperPosition
 from app.config import read_execution_mode, settings
-from app.services.kelly import copy_stake, same_game_already_open
+from app.services.kelly import copy_stake, one_bet_per_game, same_game_already_open
 
 logger = logging.getLogger(__name__)
 
@@ -72,33 +72,33 @@ class RiskEngine:
         self.strategy = self._load_strategy()
         order_side = (side or "BUY").upper()
         live = read_execution_mode().allows_live_orders if for_live is None else bool(for_live)
-        fallback_stake, max_exposure, max_price_diff_cents, max_age = self.strategy.copy_limits(live)
+        _, max_exposure, max_price_diff_cents, max_age = self.strategy.copy_limits(live)
         # π is his fill. The cent window still uses current_us_price only as a copy gate.
-        if live:
-            stake, kelly_skip = copy_stake(
-                self.strategy,
-                source_price,
-                market_id=us_market_id,
-                db=self.db,
-                us_ask=current_us_price,
-                max_price_diff_cents=max_price_diff_cents,
-                source_wallet=source_trader_wallet,
+        stake, kelly_skip = copy_stake(
+            self.strategy,
+            source_price,
+            market_id=us_market_id,
+            db=self.db,
+            us_ask=current_us_price,
+            max_price_diff_cents=max_price_diff_cents,
+            source_wallet=source_trader_wallet,
+            live=live,
+        )
+        if kelly_skip:
+            return RiskEvaluation(
+                eligible=False,
+                reason_code=kelly_skip,
+                details={
+                    "source_price": source_price,
+                    "message": (
+                        "No seeded NBA/NFL rate for this market"
+                        if kelly_skip == "KELLY_NO_RATE"
+                        else "US ask is outside the price window"
+                        if kelly_skip == "PRICE_TOLERANCE"
+                        else "No Kelly edge at his fill price"
+                    ),
+                },
             )
-            if kelly_skip:
-                return RiskEvaluation(
-                    eligible=False,
-                    reason_code=kelly_skip,
-                    details={
-                        "source_price": source_price,
-                        "message": (
-                            "No seeded NBA/NFL rate for this market"
-                            if kelly_skip == "KELLY_NO_RATE"
-                            else "No Kelly edge at his fill price"
-                        ),
-                    },
-                )
-        else:
-            stake = fallback_stake
 
         # 1. Check signal age (spec: default 120 seconds)
         age_seconds = (now - source_timestamp).total_seconds()
@@ -202,11 +202,8 @@ class RiskEngine:
                 },
             )
 
-        if (
-            live
-            and (self.strategy.sizing_mode or "kelly").strip().lower() == "kelly"
-            and (True if self.strategy.kelly_one_bet_per_game is None else bool(self.strategy.kelly_one_bet_per_game))
-            and same_game_already_open(self.db, us_market_id)
+        if one_bet_per_game(self.strategy, live=live) and same_game_already_open(
+            self.db, us_market_id, paper=not live
         ):
             return RiskEvaluation(
                 eligible=False,

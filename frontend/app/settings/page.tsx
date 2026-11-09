@@ -304,11 +304,18 @@ export default function SettingsPage() {
     setError(null);
     setSuccess(null);
     try {
+      const paperBook = settings.paper_kelly_bankroll_usd ?? settings.paper_max_open_exposure_usd ?? 50;
       await updateStrategySettings({
         paper_fixed_stake_usd: settings.paper_fixed_stake_usd ?? 5,
         paper_max_open_exposure_usd: settings.paper_max_open_exposure_usd ?? 50,
         paper_max_price_difference_cents: settings.paper_max_price_difference_cents ?? 5,
         paper_max_signal_age_seconds: settings.paper_max_signal_age_seconds ?? 180,
+        paper_sizing_mode: settings.paper_sizing_mode ?? "kelly",
+        paper_kelly_fraction: settings.paper_kelly_fraction ?? 0.25,
+        paper_kelly_bankroll_usd: paperBook,
+        paper_kelly_probability_source: settings.paper_kelly_probability_source ?? "manual",
+        paper_kelly_edge: settings.paper_kelly_edge ?? 0.3,
+        paper_kelly_one_bet_per_game: settings.paper_kelly_one_bet_per_game ?? true,
       });
       setSuccess("Paper settings saved");
       setTimeout(() => setSuccess(null), 3000);
@@ -711,26 +718,26 @@ export default function SettingsPage() {
 
           <Card
             title="Paper copy size"
-            description="Used only while live trading is off. Does not spend real money."
+            description="Simulated copies. Does not spend real money. The flat stake is used only when paper Kelly is off."
           >
             <div className="divide-y divide-gray-100">
-              <Field label="Stake per trade" hint="Simulated dollars on each paper copy">
+              <Field label="Stake per trade" hint="Simulated dollars on each paper copy when Kelly is off">
                 <input
                   type="number"
                   step="0.01"
                   min="0.01"
-                  max="100"
+                  max="100000"
                   value={settings.paper_fixed_stake_usd ?? 5}
                   onChange={(e) => handleChange("paper_fixed_stake_usd", parseFloat(e.target.value))}
                   className={inputClass}
                 />
               </Field>
-              <Field label="Max open exposure" hint="Cap across open paper copies">
+              <Field label="Max open exposure" hint="Cap across open paper copies. Separate from the paper Kelly bankroll.">
                 <input
                   type="number"
                   step="1"
                   min="1"
-                  max="1000"
+                  max="100000"
                   value={settings.paper_max_open_exposure_usd ?? 50}
                   onChange={(e) => handleChange("paper_max_open_exposure_usd", parseFloat(e.target.value))}
                   className={inputClass}
@@ -758,6 +765,87 @@ export default function SettingsPage() {
                   className={inputClass}
                 />
               </Field>
+            </div>
+          </Card>
+
+          <Card
+            title="Paper Kelly size"
+            description="On by default, same formula as live. Each paper copy spends a fraction of the paper bankroll at the US ask, using that wallet's adaptive NBA/NFL rate. Bankroll and max open exposure stay separate, so you can test a larger book than live. A paper stake under a dollar still opens; nothing is bumped up to the flat stake."
+          >
+            <div className="divide-y divide-gray-100">
+              <label className="flex items-start gap-3 py-3">
+                <input
+                  type="checkbox"
+                  checked={(settings.paper_sizing_mode ?? "kelly") === "kelly"}
+                  onChange={(e) => handleChange("paper_sizing_mode", e.target.checked ? "kelly" : "fixed")}
+                  className="mt-1"
+                />
+                <span>
+                  <span className="block text-sm font-medium text-gray-900">Use fractional Kelly</span>
+                  <span className="text-sm text-gray-500">
+                    On by default. Off uses the flat paper stake.
+                  </span>
+                </span>
+              </label>
+              <Field label="Kelly bankroll" hint="Dollars paper Kelly sizes against. Independent of live, and independent of max open exposure.">
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  max="100000"
+                  value={settings.paper_kelly_bankroll_usd ?? 50}
+                  onChange={(e) => handleChange("paper_kelly_bankroll_usd", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Kelly fraction" hint="1 is full Kelly. 0.25 is quarter Kelly.">
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.05"
+                  max="1"
+                  value={settings.paper_kelly_fraction ?? 0.25}
+                  onChange={(e) => handleChange("paper_kelly_fraction", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Probability source" hint="Manual uses that wallet's seeded NBA or NFL rate. His fill plus edge adds that edge to the price.">
+                <select
+                  value={settings.paper_kelly_probability_source ?? "manual"}
+                  onChange={(e) => handleChange("paper_kelly_probability_source", e.target.value)}
+                  className={`${inputClass} w-auto min-w-[12rem]`}
+                >
+                  <option value="manual">Manual probability</option>
+                  <option value="market_plus_edge">His fill plus edge</option>
+                </select>
+              </Field>
+              {(settings.paper_kelly_probability_source ?? "manual") === "market_plus_edge" ? (
+                <Field label="Edge over his fill" hint="Added to his fill to get p. 0.30 at a 40¢ fill is 70%.">
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    max="0.5"
+                    value={settings.paper_kelly_edge ?? 0.3}
+                    onChange={(e) => handleChange("paper_kelly_edge", parseFloat(e.target.value))}
+                    className={inputClass}
+                  />
+                </Field>
+              ) : null}
+              <label className="flex items-start gap-3 py-3">
+                <input
+                  type="checkbox"
+                  checked={settings.paper_kelly_one_bet_per_game ?? true}
+                  onChange={(e) => handleChange("paper_kelly_one_bet_per_game", e.target.checked)}
+                  className="mt-1"
+                />
+                <span>
+                  <span className="block text-sm font-medium text-gray-900">One Kelly bet per game</span>
+                  <span className="text-sm text-gray-500">
+                    Moneyline and spreads on the same NBA or NFL game share one paper stake. Extra fills are skipped.
+                  </span>
+                </span>
+              </label>
             </div>
             <div className="mt-6">
               <Button onClick={handleSavePaper} disabled={saving}>

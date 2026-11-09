@@ -59,8 +59,21 @@ class PaperExecutor:
         fill_id = str(uuid.uuid4())
 
         try:
-            fixed_stake, _, _, _ = self.strategy.copy_limits(live=False)
-            quantity = fixed_stake / current_price
+            _, _, tolerance_cents, _ = self.strategy.copy_limits(live=False)
+            stake, kelly_skip = copy_stake(
+                self.strategy,
+                source_price,
+                market_id=us_market_id,
+                db=self.db,
+                us_ask=current_price,
+                max_price_diff_cents=tolerance_cents,
+                source_wallet=source_trader_wallet,
+                live=False,
+            )
+            if kelly_skip or stake <= 0:
+                logger.info("Paper order skipped: %s", kelly_skip or "KELLY_NO_EDGE")
+                return None
+            quantity = stake / current_price
             fill_price = current_price
             cost = quantity * fill_price
 
@@ -83,7 +96,7 @@ class PaperExecutor:
                 side=side,
                 quantity=quantity,
                 limit_price=current_price,
-                budget_usd=fixed_stake,
+                budget_usd=stake,
                 status="FILLED",
                 submitted_at=now,
                 filled_at=now,
@@ -113,7 +126,7 @@ class PaperExecutor:
             logger.info(
                 f"Paper trade executed: {position_id} | "
                 f"{side} {quantity:.2f} @ ${fill_price:.4f} | "
-                f"Cost: ${cost:.2f} (paper stake ${fixed_stake:.2f})"
+                f"Cost: ${cost:.2f} (paper stake ${stake:.2f})"
             )
 
             return {

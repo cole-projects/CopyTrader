@@ -224,64 +224,80 @@ async def open_paper_position(
     }
 
 
+def _close_one_paper_position(
+    position: PaperPosition,
+    account: Optional[PaperAccount],
+    exit_price: Optional[float] = None,
+) -> dict:
+    """Mark one paper lot closed and return proceeds. Open subtracted cost, so close credits exit value."""
+    price = exit_price if exit_price is not None else (position.current_price or position.entry_price or 0.0)
+    exit_value = (position.quantity or 0.0) * price
+    pnl = exit_value - (position.entry_cost or 0.0)
+    position.current_price = price
+    position.current_value = exit_value
+    position.unrealized_pnl = pnl
+    position.status = "CLOSED"
+    position.closed_at = datetime.utcnow()
+    if account:
+        account.realized_pnl = (account.realized_pnl or 0.0) + pnl
+        account.current_balance = (account.current_balance or 0.0) + exit_value
+    return {"pnl": pnl, "exit_price": price, "exit_value": exit_value}
+
+
 @router.post("/position/{position_id}/close")
 async def close_paper_position(
     position_id: str,
-    exit_price: float,
+    exit_price: Optional[float] = None,
     db: Session = Depends(get_db),
 ):
-    """Close a paper trading position."""
+    """Close one paper trading position at the given price, or the current mark."""
     position = db.query(PaperPosition).filter_by(id=position_id).first()
 
     if not position:
         return {"status": "error", "message": "Position not found"}
 
-    if position.status == "CLOSED":
+    if position.status != "OPEN":
         return {"status": "error", "message": "Position already closed"}
 
-    exit_value = position.quantity * exit_price
-    pnl = exit_value - position.entry_cost
-
-    position.current_price = exit_price
-    position.current_value = exit_value
-    position.unrealized_pnl = pnl
-    position.status = "CLOSED"
-    position.closed_at = datetime.utcnow()
+    if exit_price is None:
+        mark_paper_positions(db)
+        db.refresh(position)
+        if position.status != "OPEN":
+            return {
+                "status": "ok",
+                "message": f"Closed position with ${(position.unrealized_pnl or 0):.2f} P&L",
+                "pnl": position.unrealized_pnl or 0,
+                "exit_price": position.current_price,
+                "exit_value": position.current_value,
+            }
 
     account = db.query(PaperAccount).filter_by(id="singleton").first()
-    if account:
-        account.realized_pnl += pnl
-        account.current_balance += pnl
-
+    closed = _close_one_paper_position(position, account, exit_price)
     db.commit()
 
     return {
         "status": "ok",
-        "message": f"Closed position with ${pnl:.2f} P&L",
-        "pnl": pnl,
-        "exit_price": exit_price,
+        "message": f"Closed position with ${closed['pnl']:.2f} P&L",
+        "pnl": closed["pnl"],
+        "exit_price": closed["exit_price"],
+        "exit_value": closed["exit_value"],
     }
 
 
 @router.post("/close-all")
 async def close_all_paper_positions(db: Session = Depends(get_db)):
-    """Close all open paper positions."""
+    """Close all open paper positions at the current mark."""
+    mark_paper_positions(db)
     open_positions = db.query(PaperPosition).filter_by(status="OPEN").all()
 
     if not open_positions:
-        return {"status": "ok", "closed": 0, "message": "No open positions"}
-
-    total_pnl = 0.0
-    for position in open_positions:
-        pnl = position.unrealized_pnl or 0
-        total_pnl += pnl
-        position.status = "CLOSED"
-        position.closed_at = datetime.utcnow()
+        return {"status": "ok", "closed": 0, "total_pnl": 0.0, "message": "No open positions"}
 
     account = db.query(PaperAccount).filter_by(id="singleton").first()
-    if account:
-        account.realized_pnl += total_pnl
-        account.current_balance += total_pnl
+    total_pnl = 0.0
+    for position in open_positions:
+        closed = _close_one_paper_position(position, account)
+        total_pnl += closed["pnl"]
 
     db.commit()
 

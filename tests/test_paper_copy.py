@@ -11,6 +11,8 @@ from sqlalchemy.orm import sessionmaker
 from app.database import Base
 from app.models.paper_trading import PaperAccount, PaperOrder, PaperPosition
 from app.models.settings import StrategySettings
+from app.services.adaptive import seed_wallet_rates
+from app.services.kelly import kelly_stake_usd
 from app.services.paper_copy import copy_new_paper_trades
 
 
@@ -25,6 +27,7 @@ class PaperCopyTests(unittest.TestCase):
                 id="singleton",
                 paper_fixed_stake_usd=5.0,
                 paper_max_open_exposure_usd=25.0,
+                paper_sizing_mode="fixed",
                 paper_automation_paused=False,
             )
         )
@@ -216,6 +219,80 @@ class PaperCopyTests(unittest.TestCase):
         self.assertEqual(result["copied"], 0)
         self.assertEqual(self.db.query(PaperPosition).count(), 0)
         self.assertEqual(self.db.query(PaperOrder).filter_by(status="WAITING_FOR_PRICE").count(), 1)
+
+    def _enable_paper_kelly(self, bankroll=200.0, nba=70, nfl=70):
+        settings = self.db.query(StrategySettings).one()
+        settings.paper_sizing_mode = "kelly"
+        settings.paper_kelly_fraction = 0.25
+        settings.paper_kelly_bankroll_usd = bankroll
+        settings.paper_kelly_probability_source = "manual"
+        settings.paper_kelly_one_bet_per_game = True
+        settings.paper_max_open_exposure_usd = 1000.0
+        settings.kelly_bankroll_usd = 15.0
+        settings.sizing_mode = "kelly"
+        self.db.commit()
+        seed_wallet_rates(self.db, self.wallet, nba, nfl)
+
+    def test_paper_kelly_sizes_from_the_paper_bankroll(self):
+        self._enable_paper_kelly()
+        result = copy_new_paper_trades(
+            self.db,
+            events=[self.event(price=0.40)],
+            match=self.ok_match(),
+            force=True,
+        )
+        self.assertEqual(result["copied"], 1)
+        pos = self.db.query(PaperPosition).one()
+        self.assertAlmostEqual(pos.entry_cost, kelly_stake_usd(0.70, 0.40, 0.25, 200))
+        self.assertNotAlmostEqual(pos.entry_cost, kelly_stake_usd(0.70, 0.40, 0.25, 15))
+
+    def test_paper_kelly_skips_when_the_rate_is_below_the_ask(self):
+        self._enable_paper_kelly(nba=30, nfl=30)
+        result = copy_new_paper_trades(
+            self.db,
+            events=[self.event(price=0.40)],
+            match=self.ok_match(),
+            force=True,
+        )
+        self.assertEqual(result["copied"], 0)
+        self.assertEqual(self.db.query(PaperPosition).count(), 0)
+
+    def test_paper_kelly_takes_one_bet_per_game(self):
+        self._enable_paper_kelly()
+        spread = self.event(
+            cid="0xspread",
+            outcome="Hawks -3.5",
+            slug="nba-atl-was-2026-11-04-spread",
+            price=0.40,
+        )
+        result = copy_new_paper_trades(
+            self.db,
+            events=[self.event(price=0.40), spread],
+            match=self.ok_match(),
+            force=True,
+        )
+        self.assertEqual(result["copied"], 1)
+        self.assertEqual(self.db.query(PaperPosition).filter_by(status="OPEN").count(), 1)
+
+    def test_paper_kelly_sizes_off_the_ask_after_the_price_returns(self):
+        self._enable_paper_kelly()
+        settings = self.db.query(StrategySettings).one()
+        settings.paper_max_price_difference_cents = 5.0
+        self.db.commit()
+        quotes = {"us_price": 0.70}
+        first = copy_new_paper_trades(
+            self.db,
+            events=[self.event(price=0.40)],
+            match=lambda e: (quotes, "Yes"),
+            force=True,
+        )
+        self.assertEqual(first["copied"], 0)
+        quotes["us_price"] = 0.42
+        second = copy_new_paper_trades(self.db, events=[], match=lambda e: (quotes, "Yes"), force=True)
+        self.assertEqual(second["copied"], 1)
+        pos = self.db.query(PaperPosition).one()
+        self.assertAlmostEqual(pos.entry_price, 0.42)
+        self.assertAlmostEqual(pos.entry_cost, kelly_stake_usd(0.70, 0.42, 0.25, 200))
 
 
 if __name__ == "__main__":

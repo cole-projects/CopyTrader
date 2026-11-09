@@ -25,6 +25,13 @@ class StrategySettings(Base):
     kelly_edge = Column(Float, default=0.30)
     kelly_one_bet_per_game = Column(Boolean, default=True)
 
+    paper_sizing_mode = Column(String(32), default="kelly")
+    paper_kelly_fraction = Column(Float, default=0.25)
+    paper_kelly_bankroll_usd = Column(Float, default=50.0)
+    paper_kelly_probability_source = Column(String(32), default="manual")
+    paper_kelly_edge = Column(Float, default=0.30)
+    paper_kelly_one_bet_per_game = Column(Boolean, default=True)
+
     paper_mode = Column(Boolean, default=True)
     live_trading_enabled = Column(Boolean, default=False)
 

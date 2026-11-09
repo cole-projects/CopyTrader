@@ -198,6 +198,38 @@ class KellyCopyStakeTests(unittest.TestCase):
         self.assertEqual(stake, 0.0)
         self.assertEqual(reason, "PRICE_TOLERANCE")
 
+    def test_paper_kelly_uses_the_paper_bankroll(self):
+        self._seed_other(70, 70)
+        settings = self._settings(
+            kelly_bankroll_usd=15,
+            paper_sizing_mode="kelly",
+            paper_kelly_fraction=0.25,
+            paper_kelly_bankroll_usd=400,
+            paper_kelly_probability_source="manual",
+        )
+        stake, reason = copy_stake(
+            settings,
+            0.40,
+            market_id=NBA,
+            db=self.db,
+            source_wallet=OTHER,
+            us_ask=0.40,
+            live=False,
+        )
+        self.assertIsNone(reason)
+        self.assertAlmostEqual(stake, kelly_stake_usd(0.70, 0.40, 0.25, 400))
+        live_stake, live_reason = copy_stake(
+            settings,
+            0.40,
+            market_id=NBA,
+            db=self.db,
+            source_wallet=OTHER,
+            us_ask=0.40,
+            live=True,
+        )
+        self.assertIsNone(live_reason)
+        self.assertAlmostEqual(live_stake, kelly_stake_usd(0.70, 0.40, 0.25, 15))
+
     def test_kelly_skips_when_the_ask_wipes_the_edge(self):
         stake, reason = copy_stake(
             self._settings(),

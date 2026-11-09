@@ -8,6 +8,7 @@ import {
   getPaperClosedPositions,
   getStrategySettings,
   setupPaperAccount,
+  closePaperPosition,
   closeAllPaperPositions,
   resetPaperAccount,
   runPaperBacktest,
@@ -23,6 +24,7 @@ import {
 import Link from "next/link";
 import { WalletBar } from "../components/wallet-bar";
 import { ClosedPositionsCard } from "../components/closed-positions";
+import { OpenPositionsCard } from "../components/open-positions";
 import { inScoreboard } from "../lib/scoreboard";
 import { Banner, Button, Card, Empty, Page, Stat, money, signedMoney, pnlClass, when } from "../components/ui";
 
@@ -89,6 +91,17 @@ export default function PaperTradingPage() {
     const interval = setInterval(fetchData, 5000);
     return () => clearInterval(interval);
   }, []);
+
+  const handleCloseOne = async (position: Position) => {
+    try {
+      const result = await closePaperPosition(position.id, position.current_price);
+      setSuccess(`Closed ${position.title || position.market} for ${signedMoney(result.pnl)} P&L`);
+      setError(null);
+      await fetchData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to close paper position");
+    }
+  };
 
   const handleCloseAll = async () => {
     try {
@@ -439,50 +452,13 @@ export default function PaperTradingPage() {
         </div>
       </Card>
 
-      <Card title="Open positions" description="Current is the live Polymarket price. If that market already resolved, the lot is closed at 0 or 1.">
-        {positions.length === 0 ? (
-          <Empty>
-            No open paper positions. Resume monitoring and wait for a new NBA/NFL trade from the Settings wallet.
-            Backtest is separate and does not open these lots.
-          </Empty>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-gray-100 text-left text-gray-500">
-                  <th className="pb-3 pr-4 font-medium">Market</th>
-                  <th className="pb-3 pr-4 font-medium">Side</th>
-                  <th className="pb-3 pr-4 text-right font-medium">Qty</th>
-                  <th className="pb-3 pr-4 text-right font-medium">Spent</th>
-                  <th className="pb-3 pr-4 text-right font-medium">Entry</th>
-                  <th className="pb-3 pr-4 text-right font-medium">Current</th>
-                  <th className="pb-3 text-right font-medium">P&L</th>
-                </tr>
-              </thead>
-              <tbody>
-                {positions.map((pos) => (
-                  <tr key={pos.id} className="border-b border-gray-100 last:border-0">
-                    <td className="py-3 pr-4">
-                      <p className="font-medium text-gray-900">{pos.title || pos.market}</p>
-                      <p className="text-xs text-gray-500">{pos.outcome}</p>
-                    </td>
-                    <td className="py-3 pr-4 text-gray-700">{pos.side}</td>
-                    <td className="py-3 pr-4 text-right tabular-nums">{pos.quantity.toFixed(2)}</td>
-                    <td className="py-3 pr-4 text-right tabular-nums">{money(pos.entry_cost)}</td>
-                    <td className="py-3 pr-4 text-right tabular-nums">{money(pos.entry_price, 4)}</td>
-                    <td className="py-3 pr-4 text-right tabular-nums">
-                      {money(pos.current_price || pos.entry_price, 4)}
-                    </td>
-                    <td className={`py-3 text-right tabular-nums font-medium ${pnlClass(pos.unrealized_pnl)}`}>
-                      {signedMoney(pos.unrealized_pnl)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
+      <OpenPositionsCard
+        positions={positions}
+        mode="paper"
+        description="Current is the live Polymarket price. Close uses that mark. If the market already resolved, the lot is closed at 0 or 1."
+        empty="No open paper positions. Resume monitoring and wait for a new NBA/NFL trade from the Settings wallet. Backtest is separate and does not open these lots."
+        onClose={handleCloseOne}
+      />
 
       <ClosedPositionsCard
         trades={history.filter((trade) => inScoreboard(trade.closed_at || trade.opened_at))}

@@ -78,6 +78,12 @@ export interface StrategySettings {
   kelly_probability_source?: string;
   kelly_edge?: number;
   kelly_one_bet_per_game?: boolean;
+  paper_sizing_mode?: string;
+  paper_kelly_fraction?: number;
+  paper_kelly_bankroll_usd?: number;
+  paper_kelly_probability_source?: string;
+  paper_kelly_edge?: number;
+  paper_kelly_one_bet_per_game?: boolean;
   paper_mode: boolean;
   live_trading_enabled: boolean;
   automation_paused: boolean;
@@ -127,14 +133,17 @@ export async function getPortfolioSummary(): Promise<PortfolioSummary> {
 
 export async function closePosition(
   positionId: string,
-  currentPrice: number
-): Promise<{ pnl: number; pnl_percent: number }> {
-  const query = new URLSearchParams({ current_price: String(currentPrice) });
-  const res = await fetch(`${API_BASE}/api/positions/${positionId}/close?${query}`, {
+  currentPrice?: number
+): Promise<{ pnl: number; pnl_percent: number; exit_price?: number }> {
+  const query =
+    currentPrice != null && Number.isFinite(currentPrice)
+      ? `?${new URLSearchParams({ current_price: String(currentPrice) })}`
+      : "";
+  const res = await fetch(`${API_BASE}/api/positions/${positionId}/close${query}`, {
     method: "POST",
   });
-  if (!res.ok) throw new Error("Failed to close position");
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || "Failed to close position");
   if (data.status !== "ok") throw new Error(data.message || "Position is still open");
   return data.result;
 }
@@ -507,15 +516,18 @@ export async function openPaperPosition(
 
 export async function closePaperPosition(
   positionId: string,
-  exitPrice: number
-): Promise<{ pnl: number }> {
-  const res = await fetch(`${API_BASE}/api/paper/position/${positionId}/close`, {
+  exitPrice?: number
+): Promise<{ pnl: number; exit_price?: number }> {
+  const query =
+    exitPrice != null && Number.isFinite(exitPrice)
+      ? `?${new URLSearchParams({ exit_price: String(exitPrice) })}`
+      : "";
+  const res = await fetch(`${API_BASE}/api/paper/position/${positionId}/close${query}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ exit_price: exitPrice }),
   });
-  if (!res.ok) throw new Error("Failed to close paper position");
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || "Failed to close paper position");
+  if (data.status !== "ok") throw new Error(data.message || "Failed to close paper position");
   return data;
 }
 
