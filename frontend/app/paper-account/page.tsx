@@ -23,6 +23,7 @@ import {
 import Link from "next/link";
 import { WalletBar } from "../components/wallet-bar";
 import { ClosedPositionsCard } from "../components/closed-positions";
+import { inScoreboard } from "../lib/scoreboard";
 import { Banner, Button, Card, Empty, Page, Stat, money, signedMoney, pnlClass, when } from "../components/ui";
 
 interface PaperBalance {
@@ -484,7 +485,7 @@ export default function PaperTradingPage() {
       </Card>
 
       <ClosedPositionsCard
-        trades={history}
+        trades={history.filter((trade) => inScoreboard(trade.closed_at || trade.opened_at))}
         empty="No closed paper trades yet. Simulated copies close when that wallet sells or the game resolves."
       />
     </Page>

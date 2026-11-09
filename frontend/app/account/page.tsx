@@ -24,6 +24,7 @@ import {
 import Link from "next/link";
 import { ClosedPositionsCard } from "../components/closed-positions";
 import { PnlCalendar } from "../components/pnl-calendar";
+import { inScoreboard } from "../lib/scoreboard";
 import { Banner, Button, Card, Empty, Page, Stat, money, signedMoney, pnlClass } from "../components/ui";
 
 interface Balance {
@@ -204,12 +205,12 @@ export default function AccountPage() {
           }
         />
         <Stat
-          label="Balance"
+          label="Portfolio"
           value={balance?.connected ? money(balance.balance) : "—"}
           hint={
             balance?.connected && balance.available_funds != null
-              ? `${money(balance.available_funds)} cash on Polymarket`
-              : "Polymarket US cash"
+              ? `${money(balance.available_funds)} available`
+              : "Polymarket US portfolio"
           }
         />
         <Stat label="Pending orders" value={pendingOrders?.count || 0} />
@@ -319,7 +320,9 @@ export default function AccountPage() {
         )}
       </Card>
 
-      <ClosedPositionsCard trades={history} />
+      <ClosedPositionsCard
+        trades={history.filter((trade) => inScoreboard(trade.closed_at || trade.opened_at))}
+      />
       <PnlCalendar trades={history} />
     </Page>
   );

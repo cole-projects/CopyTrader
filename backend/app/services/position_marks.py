@@ -97,7 +97,13 @@ def mark_from_portfolio(
         return None
     share = local_qty / us_qty if us_qty else 1.0
     value = cash * share
-    cost = us_cost * share if us_cost is not None else (entry_cost or 0)
+    # Spent in the UI is local fill cost; Polymarket `cost` can differ.
+    if entry_cost is not None:
+        cost = entry_cost
+    elif us_cost is not None:
+        cost = us_cost * share
+    else:
+        cost = 0
     return round(value / local_qty, 4), value, value - cost
 
 
@@ -229,27 +235,28 @@ def portfolio_value(cash: float | None, us_positions: dict[str, dict] | None = N
 
 
 def reported_account_value(
-    cash: float | None,
-    asset_notional: float | None,
+    buying_power: float | None,
     position_marks: float | None = None,
+    asset_notional: float | None = None,
 ) -> tuple[float | None, float | None]:
-    """Portfolio total and cash, using the figures Polymarket reports.
+    """Portfolio total and available cash, matching the Polymarket app.
 
-    currentBalance is fiat cash and does not include securities.
-    assetNotional is Polymarket's own position value. Buying power already
-    includes collateral, so it is not the cash balance and must not have
-    position value added on top.
+    The app's large number is available cash plus the current value of open
+    positions. Available cash is buying power. currentBalance is higher
+    because it still includes funds that are reserved or unsettled, so it is
+    not the number on that screen. A zero assetNotional does not mean the
+    positions are worthless; their value is the sum of position marks.
     """
-    if cash is None:
+    if buying_power is None:
         return None, None
-    cash_value = float(cash)
-    if asset_notional is not None:
-        holdings = float(asset_notional)
-    elif position_marks is not None:
+    available = float(buying_power)
+    if position_marks is not None:
         holdings = float(position_marks)
+    elif asset_notional:
+        holdings = float(asset_notional)
     else:
-        return None, cash_value
-    return cash_value + holdings, cash_value
+        holdings = 0.0
+    return available + holdings, available
 
 
 def _net_quantity(entry: dict) -> float:

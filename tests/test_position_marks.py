@@ -101,7 +101,27 @@ class PositionMarkTests(unittest.TestCase):
         )
         self.assertAlmostEqual(price, 0.99)
         self.assertAlmostEqual(value, 8.5338)
-        self.assertAlmostEqual(pnl, 8.5338 - 4.977)
+        self.assertAlmostEqual(pnl, 8.5338 - 4.8272)
+
+    def test_buy_pnl_uses_spent_not_exchange_cost(self):
+        """A BUY cannot lose more than Spent just because Polymarket's cost is higher."""
+        qty = 2.47
+        entry = 0.48
+        spent = qty * entry
+        price, value, pnl = mark_from_portfolio(
+            {
+                "cashValue": money(qty * 0.005),
+                "cost": money(1.22),
+                "netPositionDecimal": "2.4700",
+            },
+            qty,
+            entry_cost=spent,
+        )
+        self.assertAlmostEqual(price, 0.005)
+        self.assertAlmostEqual(value, qty * 0.005)
+        self.assertAlmostEqual(pnl, value - spent)
+        self.assertGreaterEqual(pnl, -spent - 1e-9)
+        self.assertAlmostEqual(round(pnl, 2), -1.17)
 
     def test_negative_net_still_uses_cash_value(self):
         price, value, pnl = mark_from_portfolio(
@@ -128,15 +148,20 @@ class PositionMarkTests(unittest.TestCase):
             68.66,
         )
 
-    def test_reported_balance_uses_polymarket_cash_and_position_value(self):
-        total, cash = reported_account_value(50.53, 18.13)
-        self.assertAlmostEqual(total, 68.66)
-        self.assertAlmostEqual(cash, 50.53)
+    def test_reported_portfolio_is_available_plus_position_value(self):
+        total, available = reported_account_value(74.22, 2.83)
+        self.assertAlmostEqual(total, 77.05)
+        self.assertAlmostEqual(available, 74.22)
 
-    def test_reported_balance_falls_back_to_position_marks(self):
-        total, cash = reported_account_value(50.53, None, 18.13)
-        self.assertAlmostEqual(total, 68.66)
-        self.assertAlmostEqual(cash, 50.53)
+    def test_zero_notional_does_not_hide_position_value(self):
+        total, available = reported_account_value(74.22, 2.83, 0)
+        self.assertAlmostEqual(total, 77.05)
+        self.assertAlmostEqual(available, 74.22)
+
+    def test_reported_balance_uses_notional_when_marks_are_missing(self):
+        total, available = reported_account_value(74.22, None, 2.83)
+        self.assertAlmostEqual(total, 77.05)
+        self.assertAlmostEqual(available, 74.22)
 
     def test_manual_polymarket_trade_is_added(self):
         added = adopt_exchange_positions(
@@ -266,7 +291,26 @@ class PositionMarkTests(unittest.TestCase):
         )
         self.assertAlmostEqual(p.current_price, 0.99)
         self.assertAlmostEqual(p.current_value_usd, 8.5338)
-        self.assertAlmostEqual(marks[p.id]["pnl"], 8.5338 - 4.977)
+        self.assertAlmostEqual(marks[p.id]["pnl"], 8.5338 - (8.62 * 0.56))
+
+    def test_refresh_losing_buy_cannot_exceed_spent(self):
+        p = self.add("lost", "almost-zero", qty=2.47, entry=0.48)
+        marks = refresh_open_marks(
+            self.db,
+            us_positions={
+                "almost-zero": {
+                    "cashValue": money(0.01235),
+                    "cost": money(1.22),
+                    "netPositionDecimal": "2.4700",
+                }
+            },
+            markets={},
+        )
+        self.db.refresh(p)
+        spent = 2.47 * 0.48
+        self.assertAlmostEqual(p.current_price, 0.005)
+        self.assertAlmostEqual(marks[p.id]["pnl"], 0.01235 - spent)
+        self.assertGreaterEqual(marks[p.id]["pnl"], -spent)
 
     def test_book_used_when_portfolio_has_no_row(self):
         p = self.add("still", "unknown-market", qty=10, entry=0.40)

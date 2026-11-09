@@ -128,7 +128,14 @@ export default function SettingsPage() {
           getTrackedTraders().catch(() => []),
           getPaperBalance().catch(() => null),
         ]);
-        if (data) setSettings(data);
+        if (data) {
+          const book = data.max_open_exposure_usd ?? data.kelly_bankroll_usd ?? 15;
+          setSettings({
+            ...data,
+            max_open_exposure_usd: book,
+            kelly_bankroll_usd: book,
+          });
+        }
         setTraders(tracked);
         for (const trader of tracked) {
           if (trader.nba_win_rate != null && trader.nfl_win_rate != null) {
@@ -249,7 +256,16 @@ export default function SettingsPage() {
   };
 
   const handleChange = (key: keyof StrategySettings, value: number | boolean | string) => {
-    if (settings) setSettings({ ...settings, [key]: value });
+    if (!settings) return;
+    if (key === "max_open_exposure_usd" || key === "kelly_bankroll_usd") {
+      setSettings({
+        ...settings,
+        max_open_exposure_usd: value as number,
+        kelly_bankroll_usd: value as number,
+      });
+      return;
+    }
+    setSettings({ ...settings, [key]: value });
   };
 
   const handleSaveLive = async () => {
@@ -258,14 +274,15 @@ export default function SettingsPage() {
     setError(null);
     setSuccess(null);
     try {
+      const book = settings.max_open_exposure_usd ?? settings.kelly_bankroll_usd ?? 15;
       await updateStrategySettings({
         fixed_stake_usd: settings.fixed_stake_usd,
-        max_open_exposure_usd: settings.max_open_exposure_usd,
+        max_open_exposure_usd: book,
         max_price_difference_cents: settings.max_price_difference_cents,
         max_signal_age_seconds: settings.max_signal_age_seconds,
         sizing_mode: settings.sizing_mode ?? "kelly",
         kelly_fraction: settings.kelly_fraction ?? 0.25,
-        kelly_bankroll_usd: settings.kelly_bankroll_usd ?? 15,
+        kelly_bankroll_usd: book,
         kelly_probability_source: settings.kelly_probability_source ?? "manual",
         kelly_edge: settings.kelly_edge ?? 0.3,
         kelly_one_bet_per_game: settings.kelly_one_bet_per_game ?? true,
@@ -452,7 +469,7 @@ export default function SettingsPage() {
                   className={inputClass}
                 />
               </Field>
-              <Field label="Max open exposure" hint="Cap across all open live copies">
+              <Field label="Max open exposure" hint="Cap across all open live copies. Kelly bankroll stays the same number.">
                 <input
                   type="number"
                   step="1"
@@ -490,7 +507,7 @@ export default function SettingsPage() {
 
           <Card
             title="Kelly size"
-            description="On by default. Each live copy spends a quarter-Kelly fraction of the bankroll at his fill, using the adaptive NBA/NFL rate. Max open exposure stays a separate cap — set it to $70 yourself. If Kelly size is under the US minimum, skip; do not bump to $3."
+            description="On by default. Each live copy spends a quarter-Kelly fraction of the bankroll at his fill, using the adaptive NBA/NFL rate. Kelly bankroll stays equal to max open exposure. If Kelly size is under the US minimum, skip; do not bump to $3."
           >
             <div className="divide-y divide-gray-100">
               <label className="flex items-start gap-3 py-3">
@@ -507,7 +524,7 @@ export default function SettingsPage() {
                   </span>
                 </span>
               </label>
-              <Field label="Kelly bankroll" hint="Dollars Kelly sizes against. Default $15. Not the exposure cap.">
+              <Field label="Kelly bankroll" hint="Dollars Kelly sizes against. Stays equal to max open exposure.">
                 <input
                   type="number"
                   step="1"

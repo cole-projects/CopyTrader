@@ -169,19 +169,17 @@ async def get_balance(db: Session = Depends(get_db)):
     current, buying_power, asset_notional, currency = _usd_balance(payload)
     from app.services.position_marks import load_us_positions, portfolio_value, reported_account_value
 
-    marks = None
-    if asset_notional is None and current is not None:
-        loaded = load_us_positions()
-        if loaded is not None:
-            marks = portfolio_value(0.0, loaded)
-    shown, cash = reported_account_value(current, asset_notional, marks)
+    available = buying_power if buying_power is not None else current
+    loaded = load_us_positions()
+    marks = portfolio_value(0.0, loaded) if loaded is not None else None
+    shown, cash = reported_account_value(available, marks, asset_notional)
     if shown is None:
-        shown = current
+        shown = available
     base.update(
         {
             "connected": True,
             "balance": shown,
-            "available_funds": cash if cash is not None else buying_power,
+            "available_funds": cash if cash is not None else available,
             "currency": currency,
         }
     )

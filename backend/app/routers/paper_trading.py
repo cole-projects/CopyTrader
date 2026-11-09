@@ -8,6 +8,7 @@ from app.database import get_db
 from app.models.paper_trading import PaperPosition, PaperOrder, PaperAccount
 from app.models.settings import StrategySettings
 from app.services.adaptive import rates_for_wallet, seed_wallet_rates
+from app.services.clear_history import in_scoreboard
 from app.services.paper_backtest import clear_paper_source, run_paper_backtest, set_paper_source
 from app.services.paper_copy import copy_new_paper_trades
 from app.services.paper_marks import mark_paper_positions
@@ -75,19 +76,24 @@ async def get_paper_portfolio_summary(db: Session = Depends(get_db)):
     mark_paper_positions(db)
     db.refresh(account)
     open_rows = db.query(PaperPosition).filter_by(status="OPEN").all()
-    closed_positions = db.query(PaperPosition).filter_by(status="CLOSED").count()
+    closed_rows = [
+        row
+        for row in db.query(PaperPosition).filter_by(status="CLOSED").all()
+        if in_scoreboard(row.closed_at or row.opened_at)
+    ]
     pending_orders = db.query(PaperOrder).filter_by(status="PENDING").count()
     unrealized = sum(pos.unrealized_pnl or 0 for pos in open_rows)
+    realized = sum(row.unrealized_pnl or 0 for row in closed_rows)
     exposure = sum(pos.entry_cost or 0 for pos in open_rows)
     strategy = _paper_strategy(db)
 
     return {
         "open_positions": len(open_rows),
-        "closed_positions": closed_positions,
-        "total_trades_executed": account.total_trades,
-        "realized_pnl": account.realized_pnl,
+        "closed_positions": len(closed_rows),
+        "total_trades_executed": len(open_rows) + len(closed_rows),
+        "realized_pnl": realized,
         "unrealized_pnl": unrealized,
-        "total_pnl": account.realized_pnl + unrealized,
+        "total_pnl": realized + unrealized,
         "total_cost_open": exposure,
         "pending_orders": pending_orders,
         "max_open_exposure_usd": strategy.paper_max_open_exposure_usd or 50.0,

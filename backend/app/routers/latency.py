@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.latency import LatencyRecord
 from app.models.settings import StrategySettings
+from app.services.clear_history import in_scoreboard
 from app.timefmt import iso_utc
 
 router = APIRouter(prefix="/api/latency", tags=["latency"])
@@ -42,11 +43,11 @@ def _summary(values: list[int]) -> dict:
 @router.get("/stats")
 async def latency_stats(db: Session = Depends(get_db)):
     """Live fill latency only. Paper trades and skipped signals are excluded."""
-    live_rows = (
-        db.query(LatencyRecord)
-        .filter(LatencyRecord.is_live_fill == "yes")
-        .all()
-    )
+    live_rows = [
+        row
+        for row in db.query(LatencyRecord).filter(LatencyRecord.is_live_fill == "yes").all()
+        if in_scoreboard(row.source_trade_timestamp or row.created_at)
+    ]
     full_fills = [
         row.detection_to_full_fill_ms
         for row in live_rows
@@ -86,13 +87,14 @@ async def latency_stats(db: Session = Depends(get_db)):
 
 @router.get("/events")
 async def latency_events(db: Session = Depends(get_db)):
-    rows = (
-        db.query(LatencyRecord)
+    rows = [
+        row
+        for row in db.query(LatencyRecord)
         .filter(LatencyRecord.is_live_fill == "yes")
         .order_by(LatencyRecord.created_at.desc())
-        .limit(100)
         .all()
-    )
+        if in_scoreboard(row.source_trade_timestamp or row.created_at)
+    ][:100]
     return {
         "events": [
             {

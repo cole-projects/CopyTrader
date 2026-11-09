@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.order import Position, Fill
+from app.services.clear_history import in_scoreboard
 from app.services.market_labels import labels_for_slugs
 from app.services.position_marks import refresh_open_marks
 from app.timefmt import iso_utc
@@ -23,9 +24,6 @@ def _open_positions_payload(db: Session) -> dict:
     for p in positions:
         mark = marks.get(p.id) or {}
         title = mark.get("title") or titles.get(p.us_market_id)
-        pnl = mark.get("pnl")
-        if pnl is None:
-            pnl = _unrealized(p)
         rows.append(
             {
                 "id": p.id,
@@ -40,7 +38,7 @@ def _open_positions_payload(db: Session) -> dict:
                 "entry_cost": p.entry_cost_usd,
                 "current_price": p.current_price,
                 "current_value": p.current_value_usd,
-                "unrealized_pnl": pnl,
+                "unrealized_pnl": _unrealized(p),
                 "opened_at": iso_utc(p.opened_at),
             }
         )
@@ -184,16 +182,17 @@ async def close_position(position_id: str, current_price: float | None = None, d
 @router.get("/summary/portfolio")
 async def portfolio_summary(db: Session = Depends(get_db)):
     """Get overall portfolio summary."""
-    marks = refresh_open_marks(db)
+    refresh_open_marks(db)
     open_positions = db.query(Position).filter_by(status="OPEN").all()
-    closed_positions = db.query(Position).filter_by(status="CLOSED").all()
+    closed_positions = [
+        row
+        for row in db.query(Position).filter_by(status="CLOSED").all()
+        if in_scoreboard(row.closed_at or row.opened_at)
+    ]
 
     total_cost = sum(p.entry_cost_usd or 0 for p in open_positions)
     total_value = sum(p.current_value_usd or 0 for p in open_positions)
-    unrealized_pnl = 0.0
-    for p in open_positions:
-        pnl = (marks.get(p.id) or {}).get("pnl")
-        unrealized_pnl += _unrealized(p) if pnl is None else pnl
+    unrealized_pnl = sum(_unrealized(p) for p in open_positions)
 
     realized_pnl = sum(p.pnl_usd or 0 for p in closed_positions)
 
