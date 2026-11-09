@@ -6,6 +6,10 @@ import { Card, parseUtc, pnlClass, signedMoney } from "./ui";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
+const DAY_NOTES: Record<string, string> = {
+  "2026-11-08": "New Kelly model",
+};
+
 function localDayKey(date: Date) {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -104,21 +108,25 @@ export function PnlCalendar({ trades }: { trades: ClosedPosition[] }) {
         ))}
         {cells.map((day, index) => {
           if (day == null) {
-            return <div key={`empty-${index}`} className="min-h-[4.25rem] bg-white" />;
+            return <div key={`empty-${index}`} className="min-h-[5.25rem] bg-white" />;
           }
           const key = `${cursor.year}-${String(cursor.month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
           const pnl = byDay.get(key);
+          const note = DAY_NOTES[key];
           const isToday = key === todayKey;
           return (
             <div
               key={key}
-              className={`min-h-[4.25rem] bg-white px-1.5 py-1.5 ${isToday ? "ring-1 ring-inset ring-gray-900" : ""}`}
+              className={`min-h-[5.25rem] bg-white px-1.5 py-1.5 ${isToday ? "ring-1 ring-inset ring-gray-900" : ""}`}
             >
               <p className="text-xs text-gray-500">{day}</p>
               {pnl != null ? (
                 <p className={`mt-1 text-xs font-semibold tabular-nums leading-tight ${pnlClass(pnl)}`}>
                   {signedMoney(pnl)}
                 </p>
+              ) : null}
+              {note ? (
+                <p className="mt-1 text-[10px] leading-tight text-gray-500">{note}</p>
               ) : null}
             </div>
           );
