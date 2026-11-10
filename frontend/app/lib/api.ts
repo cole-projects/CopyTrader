@@ -47,6 +47,8 @@ export interface PortfolioSummary {
   unrealized_pnl_percent?: number;
   realized_pnl: number;
   total_pnl: number;
+  winning_trades?: number;
+  win_rate_pct?: number | null;
   pending_orders?: number;
   max_open_exposure_usd?: number;
   paper_automation_paused?: boolean;

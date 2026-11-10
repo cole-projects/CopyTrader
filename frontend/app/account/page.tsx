@@ -231,12 +231,21 @@ export default function AccountPage() {
         <Stat label="Pending orders" value={pendingOrders?.count || 0} />
       </div>
 
-      <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <Stat label="Open positions" value={portfolio?.open_positions || 0} />
         <Stat
           label="Total P&L"
           value={<span className={pnlClass(portfolio?.total_pnl)}>{signedMoney(portfolio?.total_pnl)}</span>}
           hint={`Unrealized ${money(portfolio?.unrealized_pnl)} · realized ${money(portfolio?.realized_pnl)}`}
+        />
+        <Stat
+          label="Win rate"
+          value={portfolio?.closed_positions ? `${portfolio.win_rate_pct}%` : "—"}
+          hint={
+            portfolio?.closed_positions
+              ? `${portfolio.winning_trades ?? 0} of ${portfolio.closed_positions} closed`
+              : "Closed trades only"
+          }
         />
         <Stat
           label="Exposure"
@@ -306,7 +315,7 @@ export default function AccountPage() {
       <ClosedPositionsCard
         trades={history.filter((trade) => inScoreboard(trade.closed_at || trade.opened_at))}
       />
-      <PnlCalendar trades={history} />
+      <PnlCalendar trades={history} openPositions={positions} />
     </Page>
   );
 }

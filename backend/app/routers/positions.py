@@ -5,6 +5,7 @@ from app.models.order import Position, Fill
 from app.services.clear_history import in_scoreboard
 from app.services.market_labels import labels_for_slugs
 from app.services.position_marks import refresh_open_marks
+from app.services.win_rate import closed_win_stats
 from app.timefmt import iso_utc
 
 router = APIRouter(prefix="/api/positions", tags=["positions"])
@@ -195,6 +196,7 @@ async def portfolio_summary(db: Session = Depends(get_db)):
     unrealized_pnl = sum(_unrealized(p) for p in open_positions)
 
     realized_pnl = sum(p.pnl_usd or 0 for p in closed_positions)
+    wins = closed_win_stats(p.pnl_usd for p in closed_positions)
 
     return {
         "status": "ok",
@@ -210,5 +212,7 @@ async def portfolio_summary(db: Session = Depends(get_db)):
             else 0,
             "realized_pnl": realized_pnl,
             "total_pnl": unrealized_pnl + realized_pnl,
+            "winning_trades": wins["winning_trades"],
+            "win_rate_pct": wins["win_rate_pct"],
         },
     }

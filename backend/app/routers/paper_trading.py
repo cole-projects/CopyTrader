@@ -13,6 +13,7 @@ from app.services.clear_history import in_scoreboard
 from app.services.paper_backtest import clear_paper_source, run_paper_backtest, set_paper_source
 from app.services.paper_copy import copy_new_paper_trades
 from app.services.paper_marks import mark_paper_positions
+from app.services.win_rate import closed_win_stats
 from app.timefmt import iso_utc
 
 
@@ -71,6 +72,8 @@ async def get_paper_portfolio_summary(db: Session = Depends(get_db)):
             "pending_orders": 0,
             "max_open_exposure_usd": 50.0,
             "paper_automation_paused": True,
+            "winning_trades": 0,
+            "win_rate_pct": None,
         }
 
     copy_new_paper_trades(db)
@@ -87,6 +90,7 @@ async def get_paper_portfolio_summary(db: Session = Depends(get_db)):
     realized = sum(row.unrealized_pnl or 0 for row in closed_rows)
     exposure = sum(pos.entry_cost or 0 for pos in open_rows)
     strategy = _paper_strategy(db)
+    wins = closed_win_stats(row.unrealized_pnl for row in closed_rows)
 
     return {
         "open_positions": len(open_rows),
@@ -99,6 +103,8 @@ async def get_paper_portfolio_summary(db: Session = Depends(get_db)):
         "pending_orders": pending_orders,
         "max_open_exposure_usd": strategy.paper_max_open_exposure_usd or 50.0,
         "paper_automation_paused": bool(strategy.paper_automation_paused),
+        "winning_trades": wins["winning_trades"],
+        "win_rate_pct": wins["win_rate_pct"],
     }
 
 

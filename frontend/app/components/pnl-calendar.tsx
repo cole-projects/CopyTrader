@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import type { ClosedPosition } from "@/lib/api";
+import type { ClosedPosition, Position } from "@/lib/api";
 import { Card, parseUtc, pnlClass, signedMoney } from "./ui";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -28,7 +28,13 @@ function monthLabel(year: number, month: number) {
   return new Date(year, month, 1).toLocaleString(undefined, { month: "long", year: "numeric" });
 }
 
-export function PnlCalendar({ trades }: { trades: ClosedPosition[] }) {
+export function PnlCalendar({
+  trades,
+  openPositions = [],
+}: {
+  trades: ClosedPosition[];
+  openPositions?: Position[];
+}) {
   const [cursor, setCursor] = useState<{ year: number; month: number } | null>(null);
 
   useEffect(() => {
@@ -39,16 +45,24 @@ export function PnlCalendar({ trades }: { trades: ClosedPosition[] }) {
   const byDay = useMemo(() => {
     const totals = new Map<string, number>();
     for (const trade of trades) {
-      const key = dayKey(trade.closed_at);
+      const key = dayKey(trade.opened_at);
       if (!key) continue;
       totals.set(key, (totals.get(key) || 0) + (trade.pnl || 0));
     }
+    for (const position of openPositions) {
+      const key = dayKey(position.opened_at);
+      if (!key) continue;
+      totals.set(key, (totals.get(key) || 0) + (position.unrealized_pnl || 0));
+    }
     return totals;
-  }, [trades]);
+  }, [trades, openPositions]);
 
   if (!cursor) {
     return (
-      <Card title="Closed by day" description="Realized P&L from closed copies on each day.">
+      <Card
+        title="P&L by day"
+        description="Each lot counts on the day it opened. Open lots use the live mark, so that day's total moves until they close."
+      >
         <p className="text-sm text-gray-500">Loading…</p>
       </Card>
     );
@@ -64,7 +78,10 @@ export function PnlCalendar({ trades }: { trades: ClosedPosition[] }) {
   while (cells.length % 7 !== 0) cells.push(null);
 
   return (
-    <Card title="Closed by day" description="Realized P&L from closed copies on each day.">
+    <Card
+      title="P&L by day"
+      description="Each lot counts on the day it opened. Open lots use the live mark, so that day's total moves until they close."
+    >
       <div className="mb-3 flex items-center justify-between">
         <button
           type="button"

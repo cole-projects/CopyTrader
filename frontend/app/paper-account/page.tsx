@@ -25,6 +25,7 @@ import Link from "next/link";
 import { WalletBar } from "../components/wallet-bar";
 import { ClosedPositionsCard } from "../components/closed-positions";
 import { OpenPositionsCard } from "../components/open-positions";
+import { PnlCalendar } from "../components/pnl-calendar";
 import { inScoreboard } from "../lib/scoreboard";
 import { Banner, Button, Card, Empty, Page, Stat, money, signedMoney, pnlClass, when } from "../components/ui";
 
@@ -384,12 +385,21 @@ export default function PaperTradingPage() {
         <Stat label="Pending orders" value={portfolio?.pending_orders || 0} />
       </div>
 
-      <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <Stat label="Open positions" value={portfolio?.open_positions || 0} />
         <Stat
           label="Total P&L"
           value={<span className={pnlClass(portfolio?.total_pnl)}>{signedMoney(portfolio?.total_pnl)}</span>}
           hint={`Unrealized ${money(portfolio?.unrealized_pnl)} · realized ${money(portfolio?.realized_pnl)}`}
+        />
+        <Stat
+          label="Win rate"
+          value={portfolio?.closed_positions ? `${portfolio.win_rate_pct}%` : "—"}
+          hint={
+            portfolio?.closed_positions
+              ? `${portfolio.winning_trades ?? 0} of ${portfolio.closed_positions} closed`
+              : "Closed trades only"
+          }
         />
         <Stat
           label="Exposure"
@@ -468,6 +478,7 @@ export default function PaperTradingPage() {
         trades={history.filter((trade) => inScoreboard(trade.closed_at || trade.opened_at))}
         empty="No closed paper trades yet. Simulated copies close when that wallet sells or the game resolves."
       />
+      <PnlCalendar trades={history} openPositions={positions} />
     </Page>
   );
 }
