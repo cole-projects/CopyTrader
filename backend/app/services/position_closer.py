@@ -10,6 +10,12 @@ from app.models.order import Fill, Position
 from app.services.fees import net_exit_value
 
 FILL_TYPES = {"EXECUTION_TYPE_FILL", "EXECUTION_TYPE_PARTIAL_FILL"}
+# Floating-point leftovers at or below this are not a real tracked holding.
+DUST_QTY = 1e-6
+
+
+def _is_dust(quantity: float | None) -> bool:
+    return abs(quantity or 0) <= DUST_QTY
 
 
 def held_no_outcome(outcome: str | None, slug: str | None = None) -> bool:
@@ -139,6 +145,17 @@ def close_live_market(db: Session, slug: str, positions: list[Position], client=
         return [_failed(p, "Polymarket US keys are not configured") for p in positions]
 
     from app.adapters.polymarket_us import PolymarketUSError
+
+    local_held = sum(abs(p.quantity_held or 0) for p in positions)
+    if _is_dust(local_held):
+        remaining = _remaining(client, slug)
+        if remaining is not None and remaining <= DUST_QTY:
+            return _close_all_local(db, positions, None, f"dust_{slug}", "closed (dust)")
+        if remaining is not None and remaining > DUST_QTY:
+            return [
+                _failed(p, "Local qty is dust but Polymarket still shows a holding.")
+                for p in positions
+            ]
 
     try:
         response = client.close_position(slug)
@@ -381,7 +398,13 @@ def reconcile_settled_live_positions(
     for position in live:
         us_qty = _us_qty(us_positions.get(position.us_market_id))
         local_qty = position.quantity_held or 0
-        if us_qty + 1e-6 >= local_qty:
+        local_dust = _is_dust(local_qty)
+        if local_dust:
+            # Empty local shells stay OPEN under the normal us>=local check; clear them
+            # only when the US book is also empty (or resolved below).
+            if us_qty > DUST_QTY:
+                continue
+        elif us_qty + DUST_QTY >= local_qty:
             continue
         resolution = resolutions.get(position.us_market_id)
         exit_price = (
@@ -395,11 +418,16 @@ def reconcile_settled_live_positions(
             short = held_no_outcome(position.outcome, position.us_market_id) or is_short_resolution(
                 resolution
             )
-            if short:
+            if short and not local_dust:
                 continue
             exit_price = position.current_price if position.current_price is not None else 0.0
-        if us_qty <= 1e-6:
-            label = "closed (settled)" if resolution else "closed (sold on Polymarket)"
+        if us_qty <= DUST_QTY:
+            if resolution:
+                label = "closed (settled)"
+            elif local_dust:
+                label = "closed (dust)"
+            else:
+                label = "closed (sold on Polymarket)"
             result = _mark_closed(
                 db,
                 position,

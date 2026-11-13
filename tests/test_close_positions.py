@@ -166,6 +166,42 @@ class ClosePositionTests(unittest.TestCase):
         )
         self.assertEqual(p.status, "OPEN")
 
+    def test_zero_and_dust_qty_lots_close_when_us_book_empty(self):
+        zero = self.add("zero", live=True, qty=0.0, entry=0.475, slug="was-2pt5")
+        zero.entry_cost_usd = 0.0
+        zero.current_value_usd = 0.0
+        dust = self.add("dust", live=True, qty=1e-15, entry=0.50, slug="was-1pt5")
+        dust.entry_cost_usd = 1e-15 * 0.50
+        dust.current_value_usd = 0.0
+        self.db.commit()
+        results = reconcile_settled_live_positions(self.db, {}, client=FakeClient())
+        self.assertEqual(zero.status, "CLOSED")
+        self.assertEqual(dust.status, "CLOSED")
+        labels = {row["position_id"]: row["status"] for row in results}
+        self.assertEqual(labels["zero"], "closed (dust)")
+        self.assertEqual(labels["dust"], "closed (dust)")
+
+    def test_dust_local_stays_open_when_us_still_holds(self):
+        p = self.add("dust", live=True, qty=0.0, entry=0.50, slug="m1")
+        p.entry_cost_usd = 0.0
+        self.db.commit()
+        reconcile_settled_live_positions(
+            self.db,
+            {"m1": {"netPositionDecimal": "4.2"}},
+            client=FakeClient(),
+        )
+        self.assertEqual(p.status, "OPEN")
+
+    def test_manual_close_clears_dust_without_selling(self):
+        p = self.add("dust", live=True, qty=1e-15, entry=0.50, slug="m1")
+        p.entry_cost_usd = 0.0
+        self.db.commit()
+        client = FakeClient(remaining=0.0)
+        results = close_positions(self.db, [p], client=client)
+        self.assertEqual(p.status, "CLOSED")
+        self.assertEqual(results[0]["status"], "closed (dust)")
+        self.assertEqual(client.closed, [])
+
     def test_paper_position_is_not_auto_settled(self):
         p = self.add("paper", live=False, slug="gone")
         reconcile_settled_live_positions(self.db, {}, client=FakeClient())
