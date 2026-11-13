@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.models.paper_trading import PaperAccount, PaperOrder, PaperPosition
 from app.models.settings import StrategySettings
 from app.models.trader import TraderCursor
+from app.services.close_number import assign_close_number
 from app.services.fees import net_exit_value
 from app.services.kelly import copy_stake, one_bet_per_game, same_game_already_open
 from app.services.price_window import buy_quote_from_match, price_too_expensive, signal_age_seconds
@@ -186,6 +187,7 @@ def _close_paper_lot(db: Session, event: dict, account: PaperAccount) -> int:
         position.unrealized_pnl = pnl
         position.status = "CLOSED"
         position.closed_at = datetime.utcnow()
+        assign_close_number(db, position)
         account.realized_pnl = (account.realized_pnl or 0) + pnl
         account.current_balance = (account.current_balance or 0) + exit_value
         closed += 1

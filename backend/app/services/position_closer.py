@@ -7,6 +7,7 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 
 from app.models.order import Fill, Position
+from app.services.close_number import assign_close_number
 from app.services.fees import net_exit_value
 
 FILL_TYPES = {"EXECUTION_TYPE_FILL", "EXECUTION_TYPE_PARTIAL_FILL"}
@@ -121,12 +122,14 @@ def _mark_closed(db: Session, position: Position, exit_price: float, order_ref: 
     position.current_price = exit_price
     position.current_value_usd = exit_value
     position.pnl_usd = pnl
+    close_number = assign_close_number(db, position)
     return {
         "position_id": position.id,
         "market": position.us_market_id,
         "live": bool(position.is_live),
         "exit_price": exit_price,
         "pnl": pnl,
+        "close_number": close_number,
         "status": "closed",
     }
 

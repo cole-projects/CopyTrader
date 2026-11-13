@@ -76,6 +76,7 @@ class Position(Base):
 
     status = Column(String(50), default="OPEN")
     is_live = Column(Boolean, default=False, nullable=False, server_default="false")
+    close_number = Column(Integer, nullable=True)
 
     opened_at = Column(DateTime)
     closed_at = Column(DateTime, nullable=True)

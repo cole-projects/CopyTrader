@@ -33,6 +33,7 @@ export interface ClosedPosition {
   pnl: number;
   pnl_percent: number;
   is_live?: boolean;
+  close_number?: number | null;
   opened_at: string | null;
   closed_at: string | null;
 }

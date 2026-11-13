@@ -89,6 +89,7 @@ async def position_history(db: Session = Depends(get_db)):
                 if p.entry_cost_usd and p.entry_cost_usd > 0
                 else 0,
                 "is_live": bool(p.is_live),
+                "close_number": p.close_number,
                 "opened_at": iso_utc(p.opened_at),
                 "closed_at": iso_utc(p.closed_at),
             }
@@ -124,6 +125,7 @@ async def get_position(position_id: str, db: Session = Depends(get_db)):
             "current_value": position.current_value_usd,
             "pnl": position.pnl_usd,
             "status": position.status,
+            "close_number": position.close_number,
             "opened_at": iso_utc(position.opened_at),
             "closed_at": iso_utc(position.closed_at),
         },

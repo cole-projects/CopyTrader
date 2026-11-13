@@ -12,6 +12,7 @@ from app.models.order import Position
 from app.models.settings import StrategySettings
 from app.models.paper_trading import PaperAccount, PaperPosition
 from app.models.trader import TrackedTrader
+from app.services.close_number import assign_close_number
 from app.services.fees import net_exit_value
 from app.services.paper_copy import copy_new_paper_trades
 from app.services.price_window import signal_age_seconds
@@ -185,6 +186,7 @@ def handle_source_exit(db, event, wallet, us_market_id, execution_mode, outcome=
             position.unrealized_pnl = pnl
             position.status = "CLOSED"
             position.closed_at = datetime.utcnow()
+            assign_close_number(db, position)
             if account:
                 account.realized_pnl = (account.realized_pnl or 0) + pnl
                 account.current_balance = (account.current_balance or 0) + exit_value

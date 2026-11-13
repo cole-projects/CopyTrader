@@ -8,8 +8,9 @@ from app.database import get_db
 from app.models.paper_trading import PaperPosition, PaperOrder, PaperAccount
 from app.models.settings import StrategySettings
 from app.services.adaptive import rates_for_wallet, seed_wallet_rates
-from app.services.fees import net_exit_value
 from app.services.clear_history import in_scoreboard
+from app.services.close_number import assign_close_number
+from app.services.fees import net_exit_value
 from app.services.paper_backtest import clear_paper_source, run_paper_backtest, set_paper_source
 from app.services.paper_copy import copy_new_paper_trades
 from app.services.paper_marks import mark_paper_positions
@@ -235,6 +236,7 @@ def _close_one_paper_position(
     position: PaperPosition,
     account: Optional[PaperAccount],
     exit_price: Optional[float] = None,
+    db: Optional[Session] = None,
 ) -> dict:
     """Mark one paper lot closed and return proceeds. Open subtracted cost, so close credits exit value."""
     price = exit_price if exit_price is not None else (position.current_price or position.entry_price or 0.0)
@@ -245,10 +247,12 @@ def _close_one_paper_position(
     position.unrealized_pnl = pnl
     position.status = "CLOSED"
     position.closed_at = datetime.utcnow()
+    if db is not None:
+        assign_close_number(db, position)
     if account:
         account.realized_pnl = (account.realized_pnl or 0.0) + pnl
         account.current_balance = (account.current_balance or 0.0) + exit_value
-    return {"pnl": pnl, "exit_price": price, "exit_value": exit_value}
+    return {"pnl": pnl, "exit_price": price, "exit_value": exit_value, "close_number": position.close_number}
 
 
 @router.post("/position/{position_id}/close")
@@ -276,10 +280,11 @@ async def close_paper_position(
                 "pnl": position.unrealized_pnl or 0,
                 "exit_price": position.current_price,
                 "exit_value": position.current_value,
+                "close_number": position.close_number,
             }
 
     account = db.query(PaperAccount).filter_by(id="singleton").first()
-    closed = _close_one_paper_position(position, account, exit_price)
+    closed = _close_one_paper_position(position, account, exit_price, db=db)
     db.commit()
 
     return {
@@ -288,6 +293,7 @@ async def close_paper_position(
         "pnl": closed["pnl"],
         "exit_price": closed["exit_price"],
         "exit_value": closed["exit_value"],
+        "close_number": closed.get("close_number"),
     }
 
 
@@ -303,7 +309,7 @@ async def close_all_paper_positions(db: Session = Depends(get_db)):
     account = db.query(PaperAccount).filter_by(id="singleton").first()
     total_pnl = 0.0
     for position in open_positions:
-        closed = _close_one_paper_position(position, account)
+        closed = _close_one_paper_position(position, account, db=db)
         total_pnl += closed["pnl"]
 
     db.commit()
@@ -359,6 +365,7 @@ async def paper_history(db: Session = Depends(get_db)):
                 "exit_price": p.current_price,
                 "exit_value": p.current_value,
                 "pnl": p.unrealized_pnl,
+                "close_number": p.close_number,
                 "opened_at": iso_utc(p.opened_at),
                 "closed_at": iso_utc(p.closed_at),
             }

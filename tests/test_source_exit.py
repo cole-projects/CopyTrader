@@ -83,7 +83,10 @@ class SourceExitTests(unittest.TestCase):
         self.db.commit()
         worker_main.handle_source_exit(self.db, self.event, "0xabc", "m1", LIVE_OFF)
         self.assertEqual(p.status, "CLOSED")
-        self.assertAlmostEqual(p.unrealized_pnl, 2.0)
+        from app.services.fees import net_exit_value
+
+        self.assertAlmostEqual(p.unrealized_pnl, net_exit_value(10 * 0.6) - 4.0)
+        self.assertEqual(p.close_number, 1)
 
     def test_live_position_is_not_sold_while_live_trading_is_off(self):
         p = self.add(live=True)

@@ -12,6 +12,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.models.paper_trading import PaperAccount, PaperPosition
+from app.services.close_number import assign_close_number
 
 CLOB_API = "https://clob.polymarket.com"
 GAMMA_API = "https://gamma-api.polymarket.com"
@@ -205,6 +206,7 @@ def mark_paper_positions(
             if settle_closed and quote and quote.get("closed"):
                 position.status = "CLOSED"
                 position.closed_at = now
+                assign_close_number(db, position)
                 if account:
                     account.realized_pnl = (account.realized_pnl or 0.0) + pnl
                     account.current_balance = (account.current_balance or 0.0) + value

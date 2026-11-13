@@ -23,6 +23,7 @@ class PaperPosition(Base):
     unrealized_pnl = Column(Float, nullable=True)
 
     status = Column(String(50), default="OPEN")
+    close_number = Column(Integer, nullable=True)
 
     opened_at = Column(DateTime)
     closed_at = Column(DateTime, nullable=True)

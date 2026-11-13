@@ -21,6 +21,7 @@ export function ClosedPositionsCard({
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b border-gray-100 text-left text-gray-500">
+              <th className="pb-3 pr-3 font-medium">#</th>
               <th className="pb-3 pr-4 font-medium">Market</th>
               <th className="pb-3 pr-4 text-right font-medium">Qty</th>
               <th className="pb-3 pr-4 text-right font-medium">Spent</th>
@@ -30,7 +31,7 @@ export function ClosedPositionsCard({
           <tbody>
             {trades.length === 0 ? (
               <tr>
-                <td className="py-6 pr-4 text-sm text-gray-500" colSpan={4}>
+                <td className="py-6 pr-4 text-sm text-gray-500" colSpan={5}>
                   {empty}
                 </td>
               </tr>
@@ -51,6 +52,9 @@ export function ClosedPositionsCard({
                       tabIndex={0}
                       aria-expanded={open}
                     >
+                      <td className="py-3 pr-3 tabular-nums text-gray-500">
+                        {trade.close_number != null ? trade.close_number : "—"}
+                      </td>
                       <td className="py-3 pr-4">
                         <p className="font-medium text-gray-900">{trade.title || trade.market}</p>
                         <p className="text-xs text-gray-500">
@@ -70,8 +74,12 @@ export function ClosedPositionsCard({
                     </tr>
                     {open && (
                       <tr className="border-b border-gray-100 last:border-0 bg-gray-50">
-                        <td colSpan={4} className="px-1 py-3">
+                        <td colSpan={5} className="px-1 py-3">
                           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                            <TradeFact
+                              label="Close #"
+                              value={trade.close_number != null ? String(trade.close_number) : "—"}
+                            />
                             <TradeFact label="Spent" value={money(trade.entry_cost)} />
                             <TradeFact label="Contracts" value={(trade.quantity || 0).toFixed(2)} />
                             <TradeFact label="Entry" value={money(trade.entry_price, 4)} />

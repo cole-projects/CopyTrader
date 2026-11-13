@@ -9,6 +9,7 @@ from app.models.order import OrderRequest, Fill, Position
 from app.models.paper_trading import PaperAccount, PaperOrder, PaperPosition
 from app.models.signal import CopyOpportunity
 from app.models.settings import StrategySettings
+from app.services.close_number import assign_close_number
 from app.services.kelly import copy_stake
 from pricing import build_live_order, normalize_outcome
 
@@ -247,6 +248,7 @@ class PaperExecutor:
             position.current_price = exit_price
             position.current_value_usd = exit_value
             position.pnl_usd = pnl
+            assign_close_number(self.db, position)
 
             self.db.commit()
 
