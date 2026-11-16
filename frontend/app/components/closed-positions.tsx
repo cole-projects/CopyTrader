@@ -2,7 +2,8 @@
 
 import { Fragment, useState, type ReactNode } from "react";
 import type { ClosedPosition } from "@/lib/api";
-import { Card, money, signedMoney, pnlClass, when } from "./ui";
+import { CollapsibleCard } from "./collapsible-card";
+import { money, signedMoney, pnlClass, when } from "./ui";
 
 export function ClosedPositionsCard({
   trades,
@@ -16,7 +17,11 @@ export function ClosedPositionsCard({
   const [openTradeId, setOpenTradeId] = useState<string | null>(null);
 
   return (
-    <Card title="Closed positions" description={description}>
+    <CollapsibleCard
+      title="Closed positions"
+      description={description}
+      count={trades.length}
+    >
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead>
@@ -108,7 +113,7 @@ export function ClosedPositionsCard({
           </tbody>
         </table>
       </div>
-    </Card>
+    </CollapsibleCard>
   );
 }
 

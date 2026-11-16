@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import type { Position } from "@/lib/api";
-import { Button, Card, Empty, money, signedMoney, pnlClass } from "./ui";
+import { Button, Empty, money, signedMoney, pnlClass } from "./ui";
+import { CollapsibleCard } from "./collapsible-card";
 
 export function OpenPositionsCard({
   positions,
@@ -36,7 +37,11 @@ export function OpenPositionsCard({
   };
 
   return (
-    <Card title="Open positions" description={description}>
+    <CollapsibleCard
+      title="Open positions"
+      description={description}
+      count={positions.length}
+    >
       {positions.length === 0 ? (
         <Empty>{empty}</Empty>
       ) : (
@@ -115,6 +120,6 @@ export function OpenPositionsCard({
           </table>
         </div>
       )}
-    </Card>
+    </CollapsibleCard>
   );
 }
