@@ -241,6 +241,48 @@ class ClosePositionTests(unittest.TestCase):
         self.assertEqual(results[0]["status"], "closed (sold on Polymarket)")
         self.assertEqual(client.closed, [])
 
+    def test_live_close_uses_polymarket_commission(self):
+        p = self.add("live-fee", live=True)
+        execution = fill(10, 0.45)
+        execution["commissionNotionalCollected"] = {"value": "0.0700", "currency": "USD"}
+        client = FakeClient({"id": "ex-9", "executions": [execution]}, remaining=0)
+        close_positions(self.db, [p], client=client)
+        self.assertEqual(p.status, "CLOSED")
+        self.assertAlmostEqual(p.pnl_usd, 10 * 0.45 - 0.07 - 4.0)
+
+    def test_polymarket_sell_uses_real_sell_fee(self):
+        p = self.add("live", live=True, qty=10, entry=0.40, slug="m1")
+        sell = {
+            "type": "ACTIVITY_TYPE_TRADE",
+            "trade": {
+                "marketSlug": "m1",
+                "isAggressor": True,
+                "price": {"value": "0.70", "currency": "USD"},
+                "aggressor": {"action": "ORDER_ACTION_SELL", "intent": "ORDER_INTENT_SELL_LONG"},
+                "aggressorExecution": {
+                    "id": "exec-1",
+                    "order": {
+                        "marketSlug": "m1",
+                        "action": "ORDER_ACTION_SELL",
+                        "outcomeSide": "OUTCOME_SIDE_YES",
+                    },
+                    "lastShares": "10.0000",
+                    "commissionNotionalCollected": {"value": "0.0500", "currency": "USD"},
+                },
+            },
+        }
+        reconcile_settled_live_positions(self.db, {}, client=FakeClient(activities=[sell]))
+        self.assertEqual(p.status, "CLOSED")
+        self.assertAlmostEqual(p.current_price, 0.70)
+        self.assertAlmostEqual(p.pnl_usd, 10 * 0.70 - 0.05 - 4.0)
+
+    def test_paper_close_keeps_estimated_fee(self):
+        p = self.add("paper-fee", live=False)
+        close_positions(self.db, [p], paper_price=0.50, client=FakeClient())
+        from app.services.fees import net_exit_value
+
+        self.assertAlmostEqual(p.pnl_usd, net_exit_value(10 * 0.50) - 4.0)
+
     def test_partial_polymarket_sell_keeps_remainder_open(self):
         p = self.add("live", live=True, qty=10, entry=0.40, slug="m1")
         sell = {
@@ -405,9 +447,8 @@ class ClosePositionTests(unittest.TestCase):
         self.assertEqual(results[0]["status"], "closed (settled)")
         self.assertEqual(p.status, "CLOSED")
         self.assertAlmostEqual(p.current_price, 1.0)
-        from app.services.fees import net_exit_value
-
-        self.assertAlmostEqual(p.pnl_usd, net_exit_value(4.39 * 1.0) - 2.485)
+        # Polymarket charges nothing at settlement, so no exit fee comes off the payout.
+        self.assertAlmostEqual(p.pnl_usd, 4.39 * 1.0 - 2.485)
 
     @patch("app.services.position_closer._client")
     def test_close_one_live_position_sells_only_that_market(self, mock_client):

@@ -86,6 +86,26 @@ def _sold(response: dict) -> tuple[float, float | None]:
     return shares_total, (notional / shares_total if shares_total else None)
 
 
+def _sold_fee(response: dict) -> float | None:
+    """Polymarket's commission on a close order, or None if the response doesn't report it."""
+    total = None
+    for execution in response.get("executions") or []:
+        if execution.get("type") not in FILL_TYPES:
+            continue
+        fee = _amount(execution.get("commissionNotionalCollected"))
+        if fee is not None:
+            total = (total or 0.0) + fee
+    return total
+
+
+def _lot_fee(fee_total: float | None, lot_qty: float, total_qty: float) -> float | None:
+    if fee_total is None:
+        return None
+    if total_qty <= 0:
+        return 0.0
+    return fee_total * (abs(lot_qty or 0) / total_qty)
+
+
 def _remaining(client, slug: str) -> float | None:
     try:
         payload = client.get_positions(slug)
@@ -100,8 +120,17 @@ def _remaining(client, slug: str) -> float | None:
         return None
 
 
-def _mark_closed(db: Session, position: Position, exit_price: float, order_ref: str, now: datetime) -> dict:
-    exit_value = net_exit_value((position.quantity_held or 0) * exit_price)
+def _mark_closed(
+    db: Session,
+    position: Position,
+    exit_price: float,
+    order_ref: str,
+    now: datetime,
+    exit_fee: float | None = None,
+) -> dict:
+    """exit_fee: Polymarket's real fee for this lot ($0 at settlement). None = estimate (2%)."""
+    gross = (position.quantity_held or 0) * exit_price
+    exit_value = net_exit_value(gross) if exit_fee is None else max(0.0, gross - exit_fee)
     pnl = exit_value - (position.entry_cost_usd or 0)
     db.add(
         Fill(
@@ -153,7 +182,7 @@ def close_live_market(db: Session, slug: str, positions: list[Position], client=
     if _is_dust(local_held):
         remaining = _remaining(client, slug)
         if remaining is not None and remaining <= DUST_QTY:
-            return _close_all_local(db, positions, None, f"dust_{slug}", "closed (dust)")
+            return _close_all_local(db, positions, None, f"dust_{slug}", "closed (dust)", fee_total=0.0)
         if remaining is not None and remaining > DUST_QTY:
             return [
                 _failed(p, "Local qty is dust but Polymarket still shows a holding.")
@@ -175,7 +204,9 @@ def close_live_market(db: Session, slug: str, positions: list[Position], client=
     order_ref = f"close_{response.get('id') or slug}"
 
     if remaining == 0:
-        return _close_all_local(db, positions, avg_yes, order_ref, "closed")
+        return _close_all_local(
+            db, positions, avg_yes, order_ref, "closed", fee_total=_sold_fee(response)
+        )
 
     if sold_qty > 0:
         held = sum(p.quantity_held or 0 for p in positions) or 1
@@ -194,9 +225,11 @@ def close_live_market(db: Session, slug: str, positions: list[Position], client=
     return [_failed(p, "Nobody bought at a usable price. Position is still open.") for p in positions]
 
 
-def _close_all_local(db, positions, avg_yes, order_ref, label) -> list[dict]:
+def _close_all_local(db, positions, avg_yes, order_ref, label, fee_total: float | None = None) -> list[dict]:
+    """fee_total: Polymarket's real commission for the whole close, split by lot size (None = estimate)."""
     now = datetime.utcnow()
     results = []
+    total_qty = sum(abs(p.quantity_held or 0) for p in positions)
     for p in positions:
         if avg_yes is None:
             exit_price = p.current_price or p.entry_price or 0
@@ -204,7 +237,8 @@ def _close_all_local(db, positions, avg_yes, order_ref, label) -> list[dict]:
             exit_price = (
                 round(1 - avg_yes, 4) if _is_no(p.outcome, p.us_market_id) else avg_yes
             )
-        result = _mark_closed(db, p, exit_price, order_ref, now)
+        fee = _lot_fee(fee_total, p.quantity_held or 0, total_qty)
+        result = _mark_closed(db, p, exit_price, order_ref, now, exit_fee=fee)
         result["status"] = label
         results.append(result)
     db.commit()
@@ -341,6 +375,36 @@ def load_exit_prices(client, slugs: list[str], outcome_by_slug: dict[str, str | 
     return found
 
 
+def _outcome_side(outcome: str | None, slug: str | None) -> str:
+    return "NO" if held_no_outcome(outcome, slug) else "YES"
+
+
+def load_exit_fees(client, slugs: list[str]) -> dict[tuple[str, str], tuple[float, float]]:
+    """(slug, outcome side) -> (Polymarket sell commission $, shares sold) from recent trades."""
+    wanted = {slug for slug in slugs if slug}
+    fees: dict[tuple[str, str], list[float]] = {}
+    seen: set[str] = set()
+    for activity in _activities(client, "ACTIVITY_TYPE_TRADE"):
+        trade = activity.get("trade") or {}
+        for leg in ("aggressorExecution", "passiveExecution"):
+            execution = trade.get(leg) or {}
+            order = execution.get("order") or {}
+            commission = _amount(execution.get("commissionNotionalCollected"))
+            if commission is None or execution.get("id") in seen:
+                continue  # the counterparty's leg carries no commission for us
+            if order.get("action") not in SELL_ACTIONS and order.get("intent") not in SELL_INTENTS:
+                continue
+            slug = order.get("marketSlug")
+            if slug not in wanted:
+                continue
+            seen.add(execution.get("id"))
+            side = "NO" if order.get("outcomeSide") == "OUTCOME_SIDE_NO" else "YES"
+            row = fees.setdefault((slug, side), [0.0, 0.0])
+            row[0] += commission
+            row[1] += _amount(execution.get("lastShares")) or 0.0
+    return {key: (fee, shares) for key, (fee, shares) in fees.items()}
+
+
 def _reduce_live_position(db: Session, position: Position, remaining: float, exit_price: float, now: datetime) -> dict:
     held = position.quantity_held or 0
     sold = max(0.0, held - remaining)
@@ -396,6 +460,11 @@ def reconcile_settled_live_positions(
         slugs,
         {p.us_market_id: p.outcome for p in live},
     )
+    sell_fees = load_exit_fees(client, slugs)
+    local_qty_by_side: dict[tuple[str, str], float] = {}
+    for p in live:
+        key = (p.us_market_id, _outcome_side(p.outcome, p.us_market_id))
+        local_qty_by_side[key] = local_qty_by_side.get(key, 0.0) + abs(p.quantity_held or 0)
     results = []
     now = datetime.utcnow()
     for position in live:
@@ -415,8 +484,16 @@ def reconcile_settled_live_positions(
             if resolution
             else None
         )
+        # Settlement and dust carry no Polymarket fee; a sale uses the real sell commission.
+        exit_fee: float | None = 0.0 if (exit_price is not None or local_dust) else None
         if exit_price is None:
             exit_price = sells.get(position.us_market_id)
+            if exit_price is not None and not local_dust:
+                key = (position.us_market_id, _outcome_side(position.outcome, position.us_market_id))
+                fee_total, sold = sell_fees.get(key, (None, 0.0))
+                if fee_total is not None and sold > 0:
+                    sold_share = min(1.0, sold / (local_qty_by_side.get(key) or local_qty))
+                    exit_fee = fee_total / sold * local_qty * sold_share
         if exit_price is None:
             short = held_no_outcome(position.outcome, position.us_market_id) or is_short_resolution(
                 resolution
@@ -437,6 +514,7 @@ def reconcile_settled_live_positions(
                 exit_price,
                 f"us_sync_{position.us_market_id}",
                 now,
+                exit_fee=exit_fee,
             )
             result["status"] = label
             results.append(result)
