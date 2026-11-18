@@ -291,9 +291,66 @@ class PositionMarkTests(unittest.TestCase):
         )
         self.assertAlmostEqual(p.current_price, 0.99)
         self.assertAlmostEqual(p.current_value_usd, 8.5338)
-        self.assertAlmostEqual(marks[p.id]["pnl"], 8.5338 - (8.62 * 0.56))
+        # Live lots take Polymarket's own cost (fee included) as Spent.
+        self.assertAlmostEqual(p.entry_cost_usd, 4.977)
+        self.assertAlmostEqual(marks[p.id]["pnl"], 8.5338 - 4.977)
 
-    def test_refresh_losing_buy_cannot_exceed_spent(self):
+    def test_refresh_live_spent_matches_polymarket_cost_with_fee(self):
+        """Hornets lot from 2026-11-17: 10.89 @ 28c is $3.05 before the fee; Polymarket says $3.259."""
+        p = self.add("hornets", "aec-nba-cha-lal-2026-11-17", qty=10.89, entry=0.28)
+        refresh_open_marks(
+            self.db,
+            us_positions={
+                "aec-nba-cha-lal-2026-11-17": {
+                    "cashValue": money(8.3853),
+                    "cost": money(3.2590),
+                    "netPositionDecimal": "10.8900",
+                }
+            },
+            markets={},
+        )
+        self.db.refresh(p)
+        self.assertAlmostEqual(p.entry_cost_usd, 3.259)
+        self.assertAlmostEqual(p.entry_price, 0.28)  # entry % still matches Polymarket's "Entry 28%"
+
+    def test_refresh_live_cost_split_across_local_lots(self):
+        a = self.add("lot-a", "split-market", qty=3.0, entry=0.50)
+        b = self.add("lot-b", "split-market", qty=1.0, entry=0.50)
+        refresh_open_marks(
+            self.db,
+            us_positions={
+                "split-market": {
+                    "cashValue": money(2.4),
+                    "cost": money(2.10),
+                    "netPositionDecimal": "4.0000",
+                }
+            },
+            markets={},
+        )
+        self.db.refresh(a)
+        self.db.refresh(b)
+        self.assertAlmostEqual(a.entry_cost_usd, 1.575)
+        self.assertAlmostEqual(b.entry_cost_usd, 0.525)
+
+    def test_refresh_paper_position_keeps_local_spent(self):
+        p = self.add("paper", "paper-market", qty=10.0, entry=0.40)
+        p.is_live = False
+        self.db.commit()
+        refresh_open_marks(
+            self.db,
+            us_positions={
+                "paper-market": {
+                    "cashValue": money(5.0),
+                    "cost": money(4.30),
+                    "netPositionDecimal": "10.0000",
+                }
+            },
+            markets={},
+        )
+        self.db.refresh(p)
+        self.assertAlmostEqual(p.entry_cost_usd, 4.0)
+
+    def test_refresh_losing_live_buy_includes_entry_fee(self):
         p = self.add("lost", "almost-zero", qty=2.47, entry=0.48)
         marks = refresh_open_marks(
             self.db,
@@ -307,10 +364,10 @@ class PositionMarkTests(unittest.TestCase):
             markets={},
         )
         self.db.refresh(p)
-        spent = 2.47 * 0.48
         self.assertAlmostEqual(p.current_price, 0.005)
-        self.assertAlmostEqual(marks[p.id]["pnl"], 0.01235 - spent)
-        self.assertGreaterEqual(marks[p.id]["pnl"], -spent)
+        # Real loss is what Polymarket charged (1.22, fee included), not shares x price (1.1856).
+        self.assertAlmostEqual(p.entry_cost_usd, 1.22)
+        self.assertAlmostEqual(marks[p.id]["pnl"], 0.01235 - 1.22)
 
     def test_book_used_when_portfolio_has_no_row(self):
         p = self.add("still", "unknown-market", qty=10, entry=0.40)

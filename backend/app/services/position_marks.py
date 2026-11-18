@@ -84,6 +84,21 @@ def display_title(meta: dict | None, fallback: str = "") -> str:
     return title or fallback
 
 
+def live_entry_cost(entry: dict, quantity: float) -> float | None:
+    """Polymarket's own cost for this lot (includes the entry fee), split by share of the US position.
+
+    Live positions use this so "spent" matches the Polymarket app to the cent; shares x fill price
+    leaves out the fee Polymarket charges on the buy.
+    """
+    us_cost = _amount(entry.get("cost"))
+    us_qty = abs(_amount(entry.get("netPositionDecimal")) or 0)
+    local_qty = abs(quantity or 0)
+    if us_cost is None or us_cost <= 0 or local_qty <= 0:
+        return None
+    share = min(local_qty / us_qty, 1.0) if us_qty else 1.0
+    return round(us_cost * share, 4)
+
+
 def mark_from_portfolio(
     entry: dict,
     quantity: float,
@@ -97,7 +112,8 @@ def mark_from_portfolio(
         return None
     share = local_qty / us_qty if us_qty else 1.0
     value = cash * share
-    # Spent in the UI is local fill cost; Polymarket `cost` can differ.
+    # Spent comes from the position (live lots already carry Polymarket's fee-inclusive cost,
+    # see live_entry_cost); fall back to Polymarket `cost` only when we have none.
     if entry_cost is not None:
         cost = entry_cost
     elif us_cost is not None:
@@ -544,6 +560,11 @@ def refresh_open_marks(
         pnl = None
         if entry:
             title = display_title(entry.get("marketMetadata"), slug or "")
+            if position.is_live:
+                us_cost = live_entry_cost(entry, position.quantity_held or 0)
+                if us_cost is not None and us_cost != position.entry_cost_usd:
+                    position.entry_cost_usd = us_cost
+                    changed = True
             marked = mark_from_portfolio(
                 entry,
                 position.quantity_held or 0,
