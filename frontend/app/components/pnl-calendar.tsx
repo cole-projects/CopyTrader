@@ -8,6 +8,7 @@ const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 const DAY_NOTES: Record<string, string> = {
   "2026-11-08": "New Kelly model",
+  "2026-11-21": "Live: skip under 30¢",
 };
 
 function localDayKey(date: Date) {
