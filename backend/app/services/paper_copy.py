@@ -288,6 +288,11 @@ def _retry_price_waits(
             skipped += 1
             continue
         cid, outcome = parsed
+        if strategy.below_min_entry_price(order.limit_price, live=False):
+            order.status = "CANCELLED"
+            skipped += 1
+            logger.info("Paper copy skipped: BELOW_MIN_PRICE (%s)", order.market)
+            continue
         age = signal_age_seconds(order.submitted_at)
         if age > max_age:
             order.status = "EXPIRED"
@@ -393,6 +398,14 @@ def copy_new_paper_trades(
                 continue
             if not is_copyable_sports_trade(event):
                 skipped += 1
+                continue
+            if strategy.below_min_entry_price(event.get("price"), live=False):
+                skipped += 1
+                logger.info(
+                    "Paper copy skipped: BELOW_MIN_PRICE %.2f (%s)",
+                    float(event.get("price") or 0),
+                    event.get("title") or cid,
+                )
                 continue
             existing = (
                 db.query(PaperPosition)

@@ -280,6 +280,7 @@ export default function SettingsPage() {
         max_open_exposure_usd: book,
         max_price_difference_cents: settings.max_price_difference_cents,
         max_signal_age_seconds: settings.max_signal_age_seconds,
+        min_entry_price_cents: settings.min_entry_price_cents ?? 0,
         sizing_mode: settings.sizing_mode ?? "kelly",
         kelly_fraction: settings.kelly_fraction ?? 0.25,
         kelly_bankroll_usd: book,
@@ -310,6 +311,7 @@ export default function SettingsPage() {
         paper_max_open_exposure_usd: settings.paper_max_open_exposure_usd ?? 50,
         paper_max_price_difference_cents: settings.paper_max_price_difference_cents ?? 5,
         paper_max_signal_age_seconds: settings.paper_max_signal_age_seconds ?? 180,
+        paper_min_entry_price_cents: settings.paper_min_entry_price_cents ?? 0,
         paper_sizing_mode: settings.paper_sizing_mode ?? "kelly",
         paper_kelly_fraction: settings.paper_kelly_fraction ?? 0.25,
         paper_kelly_bankroll_usd: paperBook,
@@ -337,6 +339,7 @@ export default function SettingsPage() {
         backtest_max_open_exposure_usd: settings.backtest_max_open_exposure_usd ?? 50,
         backtest_max_price_difference_cents: settings.backtest_max_price_difference_cents ?? 5,
         backtest_max_signal_age_seconds: settings.backtest_max_signal_age_seconds ?? 180,
+        backtest_min_entry_price_cents: settings.backtest_min_entry_price_cents ?? 0,
         backtest_sizing_mode: settings.backtest_sizing_mode ?? "kelly",
         backtest_kelly_fraction: settings.backtest_kelly_fraction ?? 0.25,
         backtest_kelly_bankroll_usd: settings.backtest_kelly_bankroll_usd ?? 50,
@@ -531,6 +534,17 @@ export default function SettingsPage() {
                   max="10"
                   value={settings.max_price_difference_cents}
                   onChange={(e) => handleChange("max_price_difference_cents", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Skip bets under (¢)" hint="Don't copy his buys priced below this. 0 = off. His longshots under 30¢ lost money in the backtest.">
+                <input
+                  type="number"
+                  step="1"
+                  min="0"
+                  max="95"
+                  value={settings.min_entry_price_cents ?? 0}
+                  onChange={(e) => handleChange("min_entry_price_cents", parseFloat(e.target.value) || 0)}
                   className={inputClass}
                 />
               </Field>
@@ -790,6 +804,17 @@ export default function SettingsPage() {
                   className={inputClass}
                 />
               </Field>
+              <Field label="Skip bets under (¢)" hint="Don't copy his buys priced below this. 0 = off. His longshots under 30¢ lost money in the backtest.">
+                <input
+                  type="number"
+                  step="1"
+                  min="0"
+                  max="95"
+                  value={settings.paper_min_entry_price_cents ?? 0}
+                  onChange={(e) => handleChange("paper_min_entry_price_cents", parseFloat(e.target.value) || 0)}
+                  className={inputClass}
+                />
+              </Field>
               <Field label="Max signal age" hint="Seconds from his buy for the US price to come back within the difference. Then skip.">
                 <input
                   type="number"
@@ -929,6 +954,17 @@ export default function SettingsPage() {
                   max="10"
                   value={settings.backtest_max_price_difference_cents ?? 5}
                   onChange={(e) => handleChange("backtest_max_price_difference_cents", parseFloat(e.target.value))}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Skip bets under (¢)" hint="Don't copy his buys priced below this. 0 = off. His longshots under 30¢ lost money in the backtest.">
+                <input
+                  type="number"
+                  step="1"
+                  min="0"
+                  max="95"
+                  value={settings.backtest_min_entry_price_cents ?? 0}
+                  onChange={(e) => handleChange("backtest_min_entry_price_cents", parseFloat(e.target.value) || 0)}
                   className={inputClass}
                 />
               </Field>

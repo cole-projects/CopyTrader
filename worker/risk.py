@@ -73,6 +73,17 @@ class RiskEngine:
         order_side = (side or "BUY").upper()
         live = read_execution_mode().allows_live_orders if for_live is None else bool(for_live)
         _, max_exposure, max_price_diff_cents, max_age = self.strategy.copy_limits(live)
+        if order_side == "BUY" and self.strategy.below_min_entry_price(source_price, live=live):
+            floor_cents = self.strategy.min_entry_price(live=live) * 100
+            return RiskEvaluation(
+                eligible=False,
+                reason_code="BELOW_MIN_PRICE",
+                details={
+                    "source_price": source_price,
+                    "min_entry_price_cents": floor_cents,
+                    "message": f"His price {source_price * 100:.0f}¢ is under the {floor_cents:.0f}¢ minimum",
+                },
+            )
         # π is his fill. The cent window still uses current_us_price only as a copy gate.
         stake, kelly_skip = copy_stake(
             self.strategy,

@@ -97,6 +97,9 @@ export interface StrategySettings {
   backtest_kelly_probability_source?: string;
   backtest_kelly_edge?: number;
   backtest_kelly_one_bet_per_game?: boolean;
+  min_entry_price_cents?: number;
+  paper_min_entry_price_cents?: number;
+  backtest_min_entry_price_cents?: number;
   paper_mode: boolean;
   live_trading_enabled: boolean;
   automation_paused: boolean;
@@ -262,6 +265,7 @@ export interface PaperBacktestResult {
   max_exposure_usd?: number;
   max_price_difference_cents?: number;
   max_signal_age_seconds?: number;
+  min_entry_price_cents?: number;
   using_live_rules?: boolean;
   using_backtest_rules?: boolean;
   sports_only?: boolean;

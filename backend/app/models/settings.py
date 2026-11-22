@@ -43,6 +43,11 @@ class StrategySettings(Base):
     backtest_kelly_edge = Column(Float, default=0.30)
     backtest_kelly_one_bet_per_game = Column(Boolean, default=True)
 
+    # Skip his buys priced under this many cents. 0 = off. Longshots under ~30¢ lost money in his history.
+    min_entry_price_cents = Column(Float, default=0.0)
+    paper_min_entry_price_cents = Column(Float, default=0.0)
+    backtest_min_entry_price_cents = Column(Float, default=0.0)
+
     paper_mode = Column(Boolean, default=True)
     live_trading_enabled = Column(Boolean, default=False)
 
@@ -58,6 +63,27 @@ class StrategySettings(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     notes = Column(Text, nullable=True)
+
+    def min_entry_price(self, live: bool = True, book: str | None = None) -> float:
+        """Lowest price (0-1) this book will copy a buy at. 0.0 means no floor."""
+        text = (book or "").strip().lower()
+        if text not in ("live", "paper", "backtest"):
+            text = "live" if live else "paper"
+        cents = {
+            "live": self.min_entry_price_cents,
+            "paper": self.paper_min_entry_price_cents,
+            "backtest": self.backtest_min_entry_price_cents,
+        }[text]
+        return max(0.0, min(float(cents or 0.0), 99.0)) / 100.0
+
+    def below_min_entry_price(self, price, live: bool = True, book: str | None = None) -> bool:
+        floor = self.min_entry_price(live=live, book=book)
+        if floor <= 0 or price is None:
+            return False
+        try:
+            return float(price) < floor - 1e-9
+        except (TypeError, ValueError):
+            return False
 
     def copy_limits(self, live: bool = True, book: str | None = None) -> tuple[float, float, float, int]:
         """Stake, exposure, price-difference cents, and max age for this book."""

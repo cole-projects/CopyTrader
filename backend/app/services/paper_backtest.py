@@ -460,6 +460,10 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
         if key in by_market:
             skip("already_open")
             continue
+        if strategy and strategy.below_min_entry_price(event["price"], book="backtest"):
+            skip("below_min_price")
+            unopened.add(key)
+            continue
         if not us_market_exists(event):
             skip("no_market_match")
             unopened.add(key)
@@ -565,6 +569,7 @@ def run_paper_backtest(db: Session, wallet: str, limit: int = 50, sports_only: b
         "max_exposure_usd": max_exposure,
         "max_price_difference_cents": max_cents,
         "max_signal_age_seconds": max_age,
+        "min_entry_price_cents": strategy.min_entry_price(book="backtest") * 100 if strategy else 0.0,
         "using_live_rules": False,
         "using_backtest_rules": True,
         "sports_only": sports_only,
