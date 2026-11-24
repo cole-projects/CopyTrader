@@ -30,13 +30,21 @@ export interface ClosedPosition {
   entry_cost: number;
   exit_price: number;
   exit_value: number;
+  /** Polymarket's figure once the hourly check confirms the lot, else the bot's. */
   pnl: number;
   pnl_percent: number;
+  /** What the bot recorded, kept for comparison. */
+  recorded_pnl?: number | null;
+  pnl_source?: PnlSource;
+  fees?: number;
   is_live?: boolean;
   close_number?: number | null;
   opened_at: string | null;
   closed_at: string | null;
 }
+
+/** Where a realized P&L figure comes from: Polymarket's records, the bot's own, or both. */
+export type PnlSource = "polymarket" | "bot" | "mixed";
 
 export interface PortfolioSummary {
   open_positions: number;
@@ -48,6 +56,11 @@ export interface PortfolioSummary {
   unrealized_pnl_percent?: number;
   realized_pnl: number;
   total_pnl: number;
+  realized_fees?: number;
+  realized_source?: PnlSource;
+  realized_confirmed_lots?: number;
+  recorded_realized_pnl?: number;
+  reconciled_at?: string | null;
   winning_trades?: number;
   win_rate_pct?: number | null;
   pending_orders?: number;
@@ -617,6 +630,8 @@ export interface SlippageBet {
   cents_worse: number;
   stake: number;
   our_pnl: number;
+  recorded_pnl?: number;
+  pnl_source?: PnlSource;
   pnl_at_his_price: number;
   delay_cost: number;
   our_roi_pct: number;
@@ -670,6 +685,10 @@ export interface SportTotals {
   pnl: number;
   staked: number;
   roi_pct: number | null;
+  fees?: number;
+  /** What the bot recorded for the same lots. */
+  recorded_pnl?: number;
+  confirmed_lots?: number;
 }
 
 export interface SportBlock extends SportTotals {
@@ -691,7 +710,14 @@ export interface SportScore {
 
 export interface SportsReport {
   sports: Record<Sport, SportBlock>;
-  daily: ({ date: string } & Record<Sport, number>)[];
+  daily: ({ date: string; running?: Record<Sport, number> } & Record<Sport, number>)[];
+  pnl_source?: {
+    realized_source: PnlSource;
+    confirmed_lots: number;
+    closed_lots: number;
+    recorded_pnl: number;
+    reconciled_at: string | null;
+  };
   his_score: { wallet: string; nickname: string | null; by_sport: Record<Sport, SportScore> | null }[];
   your_score: Record<Sport, SportScore> | null;
   delay: Record<Sport, SlippageReport> | null;

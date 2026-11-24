@@ -25,7 +25,11 @@ function shortDate(iso: string) {
 }
 
 /** Running total of each sport's daily P&L, one point per day. */
-export function CumulativePnlChart({ daily }: { daily: ({ date: string } & Record<Sport, number>)[] }) {
+export function CumulativePnlChart({
+  daily,
+}: {
+  daily: ({ date: string; running?: Record<Sport, number> } & Record<Sport, number>)[];
+}) {
   const wrap = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [W, setW] = useState(760); // drawn at the real width so text stays 11px on phones
@@ -41,7 +45,8 @@ export function CumulativePnlChart({ daily }: { daily: ({ date: string } & Recor
   const points = useMemo(() => {
     const totals: Record<Sport, number> = { nba: 0, nfl: 0 };
     return daily.map((day) => {
-      for (const sport of SPORTS) totals[sport] = Math.round((totals[sport] + day[sport]) * 100) / 100;
+      // The API's running total is summed before rounding; fall back to adding the rounded days.
+      for (const sport of SPORTS) totals[sport] = day.running?.[sport] ?? Math.round((totals[sport] + day[sport]) * 100) / 100;
       return { date: day.date, nba: totals.nba, nfl: totals.nfl, dayNba: day.nba, dayNfl: day.nfl };
     });
   }, [daily]);

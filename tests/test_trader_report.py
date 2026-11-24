@@ -232,8 +232,8 @@ class SportStatsTests(unittest.TestCase):
         self.assertEqual(nba["by_price"][0]["pnl"], -2.0)
         self.assertEqual(nba["open_positions"], 1)
         self.assertEqual(stats["daily"], [
-            {"date": "2026-11-22", "nba": 0.0, "nfl": -1.0},
-            {"date": "2026-11-23", "nba": 0.5, "nfl": 0.0},
+            {"date": "2026-11-22", "nba": 0.0, "nfl": -1.0, "running": {"nba": 0.0, "nfl": -1.0}},
+            {"date": "2026-11-23", "nba": 0.5, "nfl": 0.0, "running": {"nba": 0.5, "nfl": -1.0}},
         ])
 
 

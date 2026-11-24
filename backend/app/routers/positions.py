@@ -5,6 +5,7 @@ from app.models.order import Position, Fill
 from app.services.clear_history import in_scoreboard
 from app.services.market_labels import labels_for_slugs
 from app.services.position_marks import refresh_open_marks
+from app.services.realized_pnl import Reconciliations, source_summary
 from app.services.win_rate import closed_win_stats
 from app.timefmt import iso_utc
 
@@ -60,7 +61,11 @@ async def list_open_positions_path(db: Session = Depends(get_db)):
 
 @router.get("/history")
 async def position_history(db: Session = Depends(get_db)):
-    """Get closed positions (trade history)."""
+    """Get closed positions (trade history).
+
+    `pnl` is Polymarket's figure once the hourly check has confirmed the lot (`pnl_source` "polymarket"),
+    otherwise the bot's; `recorded_pnl` is always what the bot recorded.
+    """
     closed = (
         db.query(Position)
         .filter_by(status="CLOSED")
@@ -68,9 +73,12 @@ async def position_history(db: Session = Depends(get_db)):
         .all()
     )
     titles = labels_for_slugs(db, [p.us_market_id for p in closed])
+    recs = Reconciliations.load(db)
+    results = {p.id: recs.result(p) for p in closed}
 
     return {
         "count": len(closed),
+        "reconciled_at": recs.checked_at.isoformat() if recs.checked_at else None,
         "closed_positions": [
             {
                 "id": p.id,
@@ -84,10 +92,11 @@ async def position_history(db: Session = Depends(get_db)):
                 "entry_cost": p.entry_cost_usd,
                 "exit_price": p.current_price,
                 "exit_value": p.current_value_usd,
-                "pnl": p.pnl_usd,
-                "pnl_percent": (p.pnl_usd / p.entry_cost_usd * 100)
-                if p.entry_cost_usd and p.entry_cost_usd > 0
-                else 0,
+                "pnl": results[p.id].pnl,
+                "pnl_percent": results[p.id].roi_pct,
+                "recorded_pnl": p.pnl_usd,
+                "pnl_source": results[p.id].source,
+                "fees": round(results[p.id].fees, 2),
                 "is_live": bool(p.is_live),
                 "close_number": p.close_number,
                 "opened_at": iso_utc(p.opened_at),
@@ -187,18 +196,22 @@ async def portfolio_summary(db: Session = Depends(get_db)):
     """Get overall portfolio summary."""
     refresh_open_marks(db)
     open_positions = db.query(Position).filter_by(status="OPEN").all()
+    # Same lots as the Performance and NBA vs NFL pages: live copies opened since the strategy start.
     closed_positions = [
         row
-        for row in db.query(Position).filter_by(status="CLOSED").all()
-        if in_scoreboard(row.closed_at or row.opened_at)
+        for row in db.query(Position).filter(Position.status != "OPEN", Position.is_live.is_(True)).all()
+        if in_scoreboard(row.opened_at)
     ]
 
     total_cost = sum(p.entry_cost_usd or 0 for p in open_positions)
     total_value = sum(p.current_value_usd or 0 for p in open_positions)
     unrealized_pnl = sum(_unrealized(p) for p in open_positions)
 
-    realized_pnl = sum(p.pnl_usd or 0 for p in closed_positions)
-    wins = closed_win_stats(p.pnl_usd for p in closed_positions)
+    recs = Reconciliations.load(db)
+    results = [recs.result(p) for p in closed_positions]
+    realized_pnl = round(sum(r.pnl for r in results), 2)  # Polymarket's figure where confirmed
+    wins = closed_win_stats(r.pnl for r in results)
+    source = source_summary(results, recs)
 
     return {
         "status": "ok",
@@ -216,5 +229,11 @@ async def portfolio_summary(db: Session = Depends(get_db)):
             "total_pnl": unrealized_pnl + realized_pnl,
             "winning_trades": wins["winning_trades"],
             "win_rate_pct": wins["win_rate_pct"],
+            "realized_fees": round(sum(r.fees for r in results), 2),
+            # Where realized_pnl comes from, and what the bot recorded, for the label under the figure.
+            "realized_source": source["realized_source"],
+            "realized_confirmed_lots": source["confirmed_lots"],
+            "recorded_realized_pnl": source["recorded_pnl"],
+            "reconciled_at": source["reconciled_at"],
         },
     }

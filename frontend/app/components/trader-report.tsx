@@ -187,7 +187,7 @@ export function TraderReportCards() {
 
       <Card
         title="His P&L vs yours on the same bets"
-        description="Your closed copies, and what the same stake would have made at the price he paid. The gap is what the delay cost."
+        description="Your closed copies, and what the same stake would have made at the price he paid. The gap is what the delay cost. Your P&L is Polymarket's own figure once the hourly check confirms a lot, fees included on both sides."
       >
         {slip.bets === 0 ? (
           <Empty>No closed copied trades yet.</Empty>

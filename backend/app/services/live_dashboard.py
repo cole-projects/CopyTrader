@@ -16,6 +16,7 @@ from app.models.order import OrderRequest, Position
 from app.models.settings import StrategySettings
 from app.models.trader import TrackedTrader
 from app.services.clear_history import in_scoreboard, scoreboard_start_utc
+from app.services.realized_pnl import Reconciliations, lot_result
 from app.services.trader_report import bet_type, sport_of
 
 LATENCY_STAGES = (
@@ -89,7 +90,8 @@ def _exposure(db: Session, wallets: list[str]) -> float:
 
 
 def _lot_row(p: Position, rec: PnlReconciliation | None = None) -> dict:
-    confirmed = rec is not None and rec.exchange_pnl is not None and p.status != "OPEN"
+    result = None if p.status == "OPEN" else lot_result(p, rec)
+    confirmed = bool(result and result.confirmed)
     return {
         "recorded_pnl": None if p.status == "OPEN" else round(p.pnl_usd or 0, 2),
         "confirmed": confirmed,
@@ -104,7 +106,7 @@ def _lot_row(p: Position, rec: PnlReconciliation | None = None) -> dict:
         "entry_fee": None if p.entry_fee_usd is None else round(p.entry_fee_usd, 2),
         "status": p.status,
         # Polymarket's figure when the lot has been checked; the bot's own record otherwise.
-        "pnl": None if p.status == "OPEN" else round(rec.exchange_pnl if confirmed else (p.pnl_usd or 0), 2),
+        "pnl": None if result is None else round(result.pnl, 2),
     }
 
 
@@ -259,13 +261,8 @@ def _totals(rows: list[dict]) -> dict:
 
 def performance(db: Session) -> dict:
     lots = [p for p in db.query(Position).filter(Position.is_live.is_(True)).all() if in_scoreboard(p.opened_at)]
-    recs = {}
-    checked_at = None
-    if _has_table(db, "pnl_reconciliations"):
-        for rec in db.query(PnlReconciliation).all():
-            recs[rec.position_id] = rec
-            if rec.checked_at and (checked_at is None or rec.checked_at > checked_at):
-                checked_at = rec.checked_at
+    recs = Reconciliations.load(db)
+    checked_at = recs.checked_at
     recorded, corrected, corrections = [], [], []
     for p in lots:
         if p.status == "OPEN":
@@ -274,18 +271,16 @@ def performance(db: Session) -> dict:
         base = {"sport": sport_of(p.us_market_id), "type": bet_type(p.us_market_id)}
         recorded.append({**base, "pnl": p.pnl_usd or 0, "cost": p.entry_cost_usd or 0,
                          "fees": (p.entry_fee_usd or 0) + (p.exit_fee_usd or 0)})
-        if rec is not None and rec.exchange_pnl is not None:
-            cost = (rec.exchange_cost or 0) + (rec.entry_fee or 0)
-            corrected.append({**base, "pnl": rec.exchange_pnl, "cost": cost,
-                              "fees": (rec.entry_fee or 0) + (rec.exit_fee or 0)})
+        result = lot_result(p, rec)  # the same figure every other page shows
+        corrected.append({**base, "pnl": result.pnl, "cost": result.cost, "fees": result.fees,
+                          **({} if result.confirmed else {"unconfirmed": True})})
+        if result.confirmed:
             if rec.status == "CORRECTED":
                 corrections.append({
                     "market": p.us_market_id, "issues": (rec.issues or "").split(","),
                     "recorded": round(p.pnl_usd or 0, 2), "exchange": round(rec.exchange_pnl, 2),
                     "difference": round(rec.difference or 0, 2),
                 })
-        else:
-            corrected.append({**recorded[-1], "unconfirmed": True})
 
     def split(rows):
         return {

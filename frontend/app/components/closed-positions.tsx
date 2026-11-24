@@ -5,6 +5,11 @@ import type { ClosedPosition } from "@/lib/api";
 import { CollapsibleCard } from "./collapsible-card";
 import { money, signedMoney, pnlClass, when } from "./ui";
 
+/** Polymarket's figure differs from what the bot recorded for this lot. */
+function corrected(trade: ClosedPosition) {
+  return trade.pnl_source === "polymarket" && trade.recorded_pnl != null && Math.abs(trade.pnl - trade.recorded_pnl) >= 0.005;
+}
+
 export function ClosedPositionsCard({
   trades,
   description = "Tap a trade for the market, contracts, and what you spent. Spent is the fill cost from your stake at the time.",
@@ -75,6 +80,9 @@ export function ClosedPositionsCard({
                       </td>
                       <td className={`py-3 text-right tabular-nums font-medium ${pnlClass(trade.pnl)}`}>
                         {signedMoney(trade.pnl)}
+                        {corrected(trade) && (
+                          <span className="block text-xs font-normal text-gray-500">bot had {signedMoney(trade.recorded_pnl)}</span>
+                        )}
                       </td>
                     </tr>
                     {open && (
@@ -91,9 +99,13 @@ export function ClosedPositionsCard({
                             <TradeFact label="Exit" value={money(trade.exit_price, 4)} />
                             <TradeFact label="Payout" value={money(trade.exit_value)} />
                             <TradeFact
-                              label="P&L"
+                              label={trade.pnl_source === "polymarket" ? "P&L (Polymarket)" : "P&L"}
                               value={<span className={pnlClass(trade.pnl)}>{signedMoney(trade.pnl)}</span>}
                             />
+                            {trade.pnl_source === "polymarket" && (
+                              <TradeFact label="Bot recorded" value={signedMoney(trade.recorded_pnl)} />
+                            )}
+                            {trade.fees != null && trade.fees > 0 && <TradeFact label="Fees" value={money(trade.fees)} />}
                             <TradeFact label="Opened" value={when(trade.opened_at)} />
                             <TradeFact label="Closed" value={when(trade.closed_at)} />
                           </div>

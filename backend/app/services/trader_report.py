@@ -33,6 +33,7 @@ from app.models.report import ClosingPrice
 from app.models.signal import CopyOpportunity, SourceTradeEvent
 from app.models.trader import TrackedTrader
 from app.services.clear_history import in_scoreboard
+from app.services.realized_pnl import Reconciliations
 from app.services.wallet_activity import DATA_API, _activity_rows, is_copyable_sports_trade, parse_trade_activity
 from app.timefmt import iso_utc
 
@@ -312,13 +313,19 @@ def our_clv(db: Session, client: httpx.Client, now: datetime | None = None) -> d
 
 def slippage_report(db: Session) -> dict:
     """His P&L vs ours on the same closed bets: what the same stake would have made at his price."""
+    recs = Reconciliations.load(db)
     rows = []
     for position, opp, _event in copied_bets(db):
-        ours, his, cost = position.entry_price, opp.source_price, position.entry_cost_usd
-        if position.status == "OPEN" or position.pnl_usd is None or not (ours and his and cost):
+        if position.status == "OPEN":
             continue
-        exit_per_share = (cost + position.pnl_usd) / (cost / ours)
-        at_his = cost / his * exit_per_share - cost
+        result = recs.result(position)  # Polymarket's figure once confirmed, the same one every page shows
+        ours, his, cost, pnl = position.entry_price, opp.source_price, result.cost, result.pnl
+        if not (result.confirmed or position.pnl_usd is not None) or not (ours and his and cost):
+            continue
+        shares = result.shares or cost / ours
+        exit_per_share = (cost + pnl) / shares  # what each share returned, after any sell fee
+        # Same money before fees, bought at his price; fees stay on both sides so they are not "delay".
+        at_his = shares * ours / his * exit_per_share - cost
         rows.append({
             "market": position.us_market_id,
             "opened_at": iso_utc(position.opened_at),
@@ -326,10 +333,12 @@ def slippage_report(db: Session) -> dict:
             "his_price": round(his, 4),
             "cents_worse": round((ours - his) * 100, 2),
             "stake": round(cost, 2),
-            "our_pnl": round(position.pnl_usd, 2),
+            "our_pnl": round(pnl, 2),
+            "recorded_pnl": round(result.recorded_pnl, 2),
+            "pnl_source": result.source,
             "pnl_at_his_price": round(at_his, 2),
-            "delay_cost": round(at_his - position.pnl_usd, 2),
-            "our_roi_pct": round(100 * position.pnl_usd / cost, 1),
+            "delay_cost": round(at_his - pnl, 2),
+            "our_roi_pct": round(100 * pnl / cost, 1),
             "his_roi_pct": round(100 * (exit_per_share / his - 1), 1),
         })
     report = _slippage_totals(rows)

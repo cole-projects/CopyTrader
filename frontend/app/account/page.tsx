@@ -45,6 +45,20 @@ interface PendingOrders {
   pending_orders: unknown[];
 }
 
+/** Says where realized P&L comes from, with the bot's own figure beside it when they differ. */
+function realizedHint(portfolio: PortfolioSummary | null) {
+  if (!portfolio) return "";
+  const realized = `Realized ${signedMoney(portfolio.realized_pnl)}`;
+  const unrealized = `unrealized ${signedMoney(portfolio.unrealized_pnl)}`;
+  const lots = portfolio.closed_positions;
+  const confirmed = portfolio.realized_confirmed_lots ?? 0;
+  if (!portfolio.realized_source || portfolio.realized_source === "bot") return `${realized} (bot record) · ${unrealized}`;
+  const source = portfolio.realized_source === "polymarket" ? "per Polymarket" : `per Polymarket on ${confirmed} of ${lots} lots`;
+  const recorded = portfolio.recorded_realized_pnl;
+  const differs = recorded != null && Math.abs(recorded - portfolio.realized_pnl) >= 0.005;
+  return `${realized} ${source}${differs ? ` (bot recorded ${signedMoney(recorded)})` : ""} · ${unrealized}`;
+}
+
 export default function AccountPage() {
   const [positions, setPositions] = useState<Position[]>([]);
   const [history, setHistory] = useState<ClosedPosition[]>([]);
@@ -237,7 +251,7 @@ export default function AccountPage() {
         <Stat
           label="Total P&L"
           value={<span className={pnlClass(portfolio?.total_pnl)}>{signedMoney(portfolio?.total_pnl)}</span>}
-          hint={`Unrealized ${money(portfolio?.unrealized_pnl)} · realized ${money(portfolio?.realized_pnl)}`}
+          hint={realizedHint(portfolio)}
         />
         <Stat
           label="Win rate"
@@ -314,7 +328,8 @@ export default function AccountPage() {
       />
 
       <ClosedPositionsCard
-        trades={history.filter((trade) => inScoreboard(trade.closed_at || trade.opened_at))}
+        trades={history.filter((trade) => inScoreboard(trade.opened_at))}
+        description="Live copies opened since the strategy start, the same lots as Total P&L. P&L is Polymarket's own figure once the hourly check confirms it; where the bot recorded something different, that is shown underneath. Tap a trade for details."
       />
       <PnlCalendar trades={history} openPositions={positions} />
       <TraderReportCards />

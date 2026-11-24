@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { getSportsReport, type Sport, type SportScore, type SportTotals, type SportsReport } from "../lib/api";
 import { CumulativePnlChart, SPORT_COLORS, SPORT_LABEL } from "../components/cumulative-pnl-chart";
-import { Card, Empty, Page, money, pnlClass, signedMoney } from "../components/ui";
+import { Card, Empty, Page, money, pnlClass, signedMoney, when } from "../components/ui";
 
 const SPORTS: Sport[] = ["nba", "nfl"];
 const BAND_TEXT: Record<string, string> = {
@@ -50,6 +50,19 @@ function ResultCells({ row }: { row: SportTotals }) {
   );
 }
 
+/** "Per Polymarket (checked …)" or "Bot record", for the line under the page title. */
+function sourceLine(data: SportsReport) {
+  const src = data.pnl_source;
+  if (!src || src.realized_source === "bot") return "P&L is the bot's own record (not checked against Polymarket yet).";
+  const checked = src.reconciled_at ? ` (checked ${when(src.reconciled_at)})` : "";
+  const scope = src.realized_source === "polymarket" ? `all ${src.closed_lots} lots` : `${src.confirmed_lots} of ${src.closed_lots} lots`;
+  return `P&L is Polymarket's own record${checked}, fees included: ${scope} confirmed. The same figures as Account and Performance.`;
+}
+
+function differs(a: number | undefined, b: number) {
+  return a != null && Math.abs(a - b) >= 0.005;
+}
+
 function ResultHead({ first }: { first: string }) {
   return (
     <thead className="text-xs text-gray-500">
@@ -93,7 +106,7 @@ export default function SportsPage() {
 
   const him = data.his_score[0]?.by_sport ?? null;
   return (
-    <Page title="NBA vs NFL" subtitle="Live copies since Nov 8, split by sport. Closed trades only; refreshes every 30 seconds.">
+    <Page title="NBA vs NFL" subtitle={`Live copies since Nov 8, split by sport. Closed trades only; refreshes every 30 seconds. ${sourceLine(data)}`}>
       <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2">
         {SPORTS.map((sport) => {
           const s = data.sports[sport];
@@ -107,7 +120,11 @@ export default function SportsPage() {
               </p>
               <p className="mt-1 text-sm text-gray-500">
                 {pct(s.roi_pct)} return on {money(s.staked)} staked
+                {s.fees ? ` · ${money(s.fees)} fees included` : ""}
               </p>
+              {differs(s.recorded_pnl, s.pnl) && (
+                <p className="mt-1 text-xs text-gray-500">Bot recorded {signedMoney(s.recorded_pnl)} before correction</p>
+              )}
               <dl className="mt-4 grid grid-cols-3 gap-2 text-xs">
                 <div>
                   <dt className="text-gray-500">Won</dt>
