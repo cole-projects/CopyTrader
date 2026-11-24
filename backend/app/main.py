@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.routers import health, account, settings, latency, markets, diagnostics, positions, account_actions, paper_trading, source_monitoring, market_mappings, paper_executor
+from app.routers import health, account, settings, latency, markets, diagnostics, positions, account_actions, paper_trading, source_monitoring, market_mappings, paper_executor, report
 from app.config import settings as app_settings
 
 app = FastAPI(
@@ -29,6 +29,7 @@ app.include_router(paper_trading.router)
 app.include_router(source_monitoring.router)
 app.include_router(market_mappings.router)
 app.include_router(paper_executor.router)
+app.include_router(report.router)
 
 
 @app.get("/")

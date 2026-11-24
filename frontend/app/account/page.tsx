@@ -26,6 +26,7 @@ import Link from "next/link";
 import { ClosedPositionsCard } from "../components/closed-positions";
 import { OpenPositionsCard } from "../components/open-positions";
 import { PnlCalendar } from "../components/pnl-calendar";
+import { TraderReportCards } from "../components/trader-report";
 import { inScoreboard } from "../lib/scoreboard";
 import { Banner, Button, Card, Empty, Page, Stat, money, signedMoney, pnlClass } from "../components/ui";
 
@@ -316,6 +317,7 @@ export default function AccountPage() {
         trades={history.filter((trade) => inScoreboard(trade.closed_at || trade.opened_at))}
       />
       <PnlCalendar trades={history} openPositions={positions} />
+      <TraderReportCards />
     </Page>
   );
 }

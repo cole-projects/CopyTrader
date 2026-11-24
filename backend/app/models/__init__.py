@@ -4,6 +4,7 @@ from app.models.market import MarketMapping
 from app.models.signal import SourceTradeEvent, CopyOpportunity
 from app.models.order import OrderRequest, Fill, Position
 from app.models.latency import LatencyRecord
+from app.models.report import ClosingPrice
 from app.models.adaptive import (
     AdaptiveFill,
     AdaptiveObservation,
@@ -22,6 +23,7 @@ __all__ = [
     "Fill",
     "Position",
     "LatencyRecord",
+    "ClosingPrice",
     "AdaptiveFill",
     "AdaptiveObservation",
     "AdaptiveSportModel",

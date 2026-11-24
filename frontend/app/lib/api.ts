@@ -585,3 +585,78 @@ export async function paperEmergencyStop(): Promise<void> {
   const res = await fetch(`${API_BASE}/api/paper/emergency-stop`, { method: "POST" });
   if (!res.ok) throw new Error("Failed to stop paper copies");
 }
+
+export interface ClvBet {
+  market: string;
+  outcome: string;
+  entry: number;
+  his_entry?: number | null;
+  close: number;
+  clv_cents: number;
+  game_start: string | null;
+}
+
+export interface ClvMeter {
+  score: number | null;
+  band: "Great" | "Good" | "Fair" | "Bad" | null;
+  bets: number;
+  avg_clv_cents: number | null;
+  beat_close_pct: number | null;
+  confident: boolean;
+  skipped: Record<string, number>;
+  recent: ClvBet[];
+  window_days?: number;
+  error?: string;
+}
+
+export interface SlippageBet {
+  market: string;
+  opened_at: string | null;
+  our_price: number;
+  his_price: number;
+  cents_worse: number;
+  stake: number;
+  our_pnl: number;
+  pnl_at_his_price: number;
+  delay_cost: number;
+  our_roi_pct: number;
+  his_roi_pct: number;
+}
+
+export interface SlippageReport {
+  bets: number;
+  staked: number;
+  our_pnl: number;
+  pnl_at_his_price: number;
+  delay_cost: number;
+  our_roi_pct: number | null;
+  his_roi_pct: number | null;
+  avg_cents_worse: number | null;
+  worse_price_pct: number | null;
+  recent: SlippageBet[];
+}
+
+export interface TraderReport {
+  generated_at: string;
+  traders: (ClvMeter & { wallet: string; nickname: string | null })[];
+  us: ClvMeter;
+  slippage: SlippageReport;
+}
+
+export interface TraderReportResponse {
+  report: TraderReport | null;
+  refreshing: boolean;
+  error: string | null;
+}
+
+export async function getTraderReport(): Promise<TraderReportResponse> {
+  const res = await fetch(`${API_BASE}/api/report`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to load trader report");
+  return res.json();
+}
+
+export async function refreshTraderReport(): Promise<TraderReportResponse> {
+  const res = await fetch(`${API_BASE}/api/report/refresh`, { method: "POST" });
+  if (!res.ok) throw new Error("Failed to refresh trader report");
+  return res.json();
+}
