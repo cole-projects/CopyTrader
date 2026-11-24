@@ -19,6 +19,26 @@ const REASONS: Record<string, string> = {
   INSUFFICIENT_LIQUIDITY: "no US price",
 };
 
+function settledCount(t: ComparedTrader) {
+  return t.exits.SETTLED ?? 0;
+}
+
+function soldCount(t: ComparedTrader) {
+  return (t.exits.SOURCE_SELL ?? 0) + (t.exits.SOURCE_SELL_NO_QUOTE ?? 0);
+}
+
+/** How much a return on this many closed bets can be trusted. */
+function sample(bets: number) {
+  if (bets >= 100) return { label: "meaningful", className: "bg-emerald-50 text-emerald-800" };
+  if (bets >= 30) return { label: "early", className: "bg-amber-50 text-amber-900" };
+  return { label: "too few", className: "bg-gray-100 text-gray-600" };
+}
+
+function SampleTag({ bets }: { bets: number }) {
+  const tag = sample(bets);
+  return <span className={`ml-2 rounded px-1.5 py-0.5 text-xs ${tag.className}`}>{tag.label}</span>;
+}
+
 export default function TradersPage() {
   const [traders, setTraders] = useState<ComparedTrader[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -41,7 +61,7 @@ export default function TradersPage() {
     <Page title="Trader comparison" subtitle="Paper forward test: every trader copied at $3 under your live rules, from the same start date.">
       <Banner tone="warn">
         PAPER ONLY. These are simulated copies with no real money and they never change who you copy live.
-        Fewer than 100 closed bets is too few to tell skill from luck.
+        Read every return next to its bet count: under 30 closed bets is too few, 30–99 is early, and only 100+ starts to separate skill from luck.
       </Banner>
       {!traders ? (
         <Empty>{failed ? "Could not load the comparison." : "Loading…"}</Empty>
@@ -55,7 +75,7 @@ export default function TradersPage() {
                 <thead className="text-xs text-gray-500">
                   <tr>
                     <th className="py-2 pr-4 font-medium">Trader</th>
-                    <th className="py-2 pr-4 font-medium">Bets</th>
+                    <th className="py-2 pr-4 font-medium">Closed bets</th>
                     <th className="py-2 pr-4 font-medium">Won</th>
                     <th className="py-2 pr-4 font-medium">P&L</th>
                     <th className="py-2 pr-4 font-medium">Return</th>
@@ -70,12 +90,18 @@ export default function TradersPage() {
                     <tr key={t.wallet}>
                       <td className="py-2.5 pr-4">
                         <p className="text-gray-900">{t.name}{t.benchmark && <span className="ml-2 rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600">live trader</span>}</p>
-                        <p className="text-xs text-gray-500">{t.days} days{t.enough_data ? "" : " · early"}</p>
+                        <p className="text-xs text-gray-500">{t.days} days of paper trading</p>
                       </td>
-                      <td className="py-2.5 pr-4 tabular-nums">{t.closed.bets}</td>
+                      <td className="py-2.5 pr-4 tabular-nums">
+                        <p className="whitespace-nowrap text-gray-900">{t.closed.bets}<SampleTag bets={t.closed.bets} /></p>
+                        <p className="whitespace-nowrap text-xs text-gray-500">{settledCount(t)} settled · {soldCount(t)} sold on his exit</p>
+                      </td>
                       <td className="py-2.5 pr-4 tabular-nums">{t.closed.bets ? `${Math.round((100 * t.closed.wins) / t.closed.bets)}%` : "—"}</td>
                       <td className={`py-2.5 pr-4 tabular-nums ${t.closed.bets ? pnlClass(t.closed.pnl) : "text-gray-500"}`}>{t.closed.bets ? signedMoney(t.closed.pnl) : "—"}</td>
-                      <td className="py-2.5 pr-4 tabular-nums">{pct(t.closed.roi_pct)}</td>
+                      <td className="py-2.5 pr-4 tabular-nums">
+                        {pct(t.closed.roi_pct)}
+                        {t.closed.bets > 0 && <span className="block text-xs text-gray-500">on {t.closed.bets} bets</span>}
+                      </td>
                       <td className="py-2.5 pr-4 tabular-nums text-gray-600">{t.roi_90_low == null ? "—" : `${t.roi_90_low}% to ${t.roi_90_high}%`}</td>
                       <td className="py-2.5 pr-4 tabular-nums">{t.closed.bets ? money(t.max_drawdown) : "—"}</td>
                       <td className="py-2.5 pr-4 tabular-nums text-gray-600">{money(t.closed.fees)}</td>
@@ -89,7 +115,18 @@ export default function TradersPage() {
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             {traders.map((t) => (
-              <Card key={t.wallet} title={t.name} description={`Since ${when(t.started_at)} · ${t.open} open (${money(t.open_exposure)})`}>
+              <Card
+                key={t.wallet}
+                title={t.name}
+                description={`${t.closed.bets} closed bets (${settledCount(t)} settled, ${soldCount(t)} sold on his exit) · ${t.open} open (${money(t.open_exposure)}) · since ${when(t.started_at)}`}
+              >
+                <p className="mb-3 text-sm">
+                  <span className={t.closed.bets ? pnlClass(t.closed.pnl) : "text-gray-500"}>
+                    {t.closed.bets ? `${signedMoney(t.closed.pnl)} · ${pct(t.closed.roi_pct)}` : "No closed bets yet"}
+                  </span>
+                  {t.closed.bets > 0 && <span className="text-gray-500"> on {t.closed.bets} bets</span>}
+                  <SampleTag bets={t.closed.bets} />
+                </p>
                 <dl className="grid grid-cols-2 gap-3 text-sm">
                   {(["nba", "nfl"] as const).map((s) => (
                     <div key={s}>
