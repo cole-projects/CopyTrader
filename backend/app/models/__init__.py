@@ -5,6 +5,13 @@ from app.models.signal import SourceTradeEvent, CopyOpportunity
 from app.models.order import OrderRequest, Fill, Position
 from app.models.latency import LatencyRecord
 from app.models.report import ClosingPrice
+from app.models.audit import (
+    PnlReconciliation,
+    ResearchPosition,
+    ResearchSignal,
+    ResearchTrader,
+    SignalDecision,
+)
 from app.models.adaptive import (
     AdaptiveFill,
     AdaptiveObservation,
@@ -24,6 +31,11 @@ __all__ = [
     "Position",
     "LatencyRecord",
     "ClosingPrice",
+    "PnlReconciliation",
+    "ResearchPosition",
+    "ResearchSignal",
+    "ResearchTrader",
+    "SignalDecision",
     "AdaptiveFill",
     "AdaptiveObservation",
     "AdaptiveSportModel",

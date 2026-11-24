@@ -489,7 +489,8 @@ class PositionMarkTests(unittest.TestCase):
         self.db.refresh(p)
         self.assertEqual(p.status, "OPEN")
 
-    def test_empty_complete_book_closes_when_recheck_confirms_gone(self):
+    def test_empty_complete_book_waits_for_a_polymarket_record_before_closing(self):
+        # Gone from the book but no settlement or sale on record: never close at the last mark.
         p = self.add("copy", "m1", qty=10)
         p.current_price = 0.50
         self.db.commit()
@@ -499,7 +500,7 @@ class PositionMarkTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "ok")
         self.db.refresh(p)
-        self.assertEqual(p.status, "CLOSED")
+        self.assertEqual(p.status, "OPEN")
 
 
 if __name__ == "__main__":

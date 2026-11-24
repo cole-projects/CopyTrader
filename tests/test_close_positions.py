@@ -59,6 +59,25 @@ class FakeClient:
         return {"activities": self.activities, "eof": True}
 
 
+class PerMarketClient(FakeClient):
+    """Account feed is empty; only asking for one market returns its history."""
+
+    def __init__(self, by_slug):
+        super().__init__()
+        self.by_slug = by_slug
+        self.slugs_asked = []
+
+    def get_activities(self, types=None, market_slug=None, cursor=None, limit=50):
+        if market_slug is None:
+            return {"activities": [], "eof": True}
+        self.slugs_asked.append(market_slug)
+        rows = [
+            a for a in self.by_slug.get(market_slug, [])
+            if types is None or a.get("type") == types
+        ]
+        return {"activities": rows, "eof": True}
+
+
 class ClosePositionTests(unittest.TestCase):
     def setUp(self):
         engine = create_engine("sqlite://")
@@ -132,6 +151,75 @@ class ClosePositionTests(unittest.TestCase):
         self.assertEqual(results[0]["status"], "partial")
         self.assertEqual(p.status, "OPEN")
         self.assertAlmostEqual(p.quantity_held, 6.0)
+
+    def test_old_settlement_is_found_by_asking_for_that_market(self):
+        # Regression (LAR -16.5): the settlement was older than the latest 50 account rows.
+        p = self.add("lar", live=True, qty=10, entry=0.45, slug="old")
+        p.current_price = 0.45  # never marked up
+        self.db.commit()
+        resolution = {
+            "type": "ACTIVITY_TYPE_POSITION_RESOLUTION",
+            "positionResolution": {
+                "marketSlug": "old",
+                "beforePosition": {"netPositionDecimal": "10", "cashValue": {"value": "10", "currency": "USD"}},
+                "afterPosition": {"netPositionDecimal": "0", "realized": {"value": "5.5", "currency": "USD"}},
+            },
+        }
+        client = PerMarketClient({"old": [resolution]})
+        results = reconcile_settled_live_positions(self.db, {}, client=client)
+        self.assertEqual(results[0]["status"], "closed (settled)")
+        self.assertAlmostEqual(p.current_price, 1.0)
+        self.assertAlmostEqual(p.pnl_usd, 10 - 4.5)
+        self.assertIn("old", client.slugs_asked)
+
+    def test_losing_settlement_found_per_market_books_zero(self):
+        # Regression (CIN -8.5): a loss was booked at the last mark instead of $0.
+        p = self.add("cin", live=True, qty=10, entry=0.40, slug="lost")
+        p.current_price = 0.31
+        self.db.commit()
+        resolution = {
+            "type": "ACTIVITY_TYPE_POSITION_RESOLUTION",
+            "positionResolution": {
+                "marketSlug": "lost",
+                "beforePosition": {"netPositionDecimal": "10", "cashValue": {"value": "0", "currency": "USD"}},
+                "afterPosition": {"netPositionDecimal": "0", "realized": {"value": "-4", "currency": "USD"}},
+            },
+        }
+        reconcile_settled_live_positions(self.db, {}, client=PerMarketClient({"lost": [resolution]}))
+        self.assertEqual(p.status, "CLOSED")
+        self.assertAlmostEqual(p.current_price, 0.0)
+        self.assertAlmostEqual(p.pnl_usd, -4.0)
+
+    def test_full_sell_with_lagging_position_read_closes_with_real_pnl(self):
+        # Regression (Giants pos-2pt5 / pos-1pt5): all shares sold but the position read still
+        # showed some, so the lot was zeroed (0 shares, $0 cost) and its loss vanished.
+        p = self.add("nyg", live=True, qty=10, entry=0.40)
+        client = FakeClient({"id": "ex-g", "executions": [fill(10, 0.10)]}, remaining=10)
+        results = close_positions(self.db, [p], client=client)
+        self.assertEqual(results[0]["status"], "closed")
+        self.assertEqual(p.status, "CLOSED")
+        self.assertAlmostEqual(p.quantity_held, 10.0)
+        self.assertLess(p.pnl_usd, -2.9)
+
+    def test_partial_sell_keeps_the_sold_part_pnl(self):
+        p = self.add("half", live=True, qty=10, entry=0.40)
+        execution = fill(4, 0.60)
+        execution["commissionNotionalCollected"] = {"value": "0.04", "currency": "USD"}
+        client = FakeClient({"id": "ex-h", "executions": [execution]}, remaining=6)
+        close_positions(self.db, [p], client=client)
+        self.assertEqual(p.status, "OPEN")
+        self.assertAlmostEqual(p.quantity_held, 6.0)
+        self.assertAlmostEqual(p.entry_cost_usd, 2.4)
+        self.assertAlmostEqual(p.realized_pnl_usd, 4 * 0.60 - 0.04 - 1.6)
+        # Selling the rest later adds both parts together.
+        rest = fill(6, 0.50)
+        rest["commissionNotionalCollected"] = {"value": "0.06", "currency": "USD"}
+        client = FakeClient({"id": "ex-i", "executions": [rest]}, remaining=0)
+        close_positions(self.db, [p], client=client)
+        self.assertEqual(p.status, "CLOSED")
+        expected = (4 * 0.60 - 0.04 - 1.6) + (6 * 0.50 - 0.06 - 2.4)
+        self.assertAlmostEqual(p.pnl_usd, expected)
+        self.assertAlmostEqual(p.exit_fee_usd, 0.10)
 
     def test_resolution_winner_closes_at_one(self):
         p = self.add("hawks", live=True, qty=10.63, entry=0.45, slug="spread")
@@ -207,14 +295,16 @@ class ClosePositionTests(unittest.TestCase):
         reconcile_settled_live_positions(self.db, {}, client=FakeClient())
         self.assertEqual(p.status, "OPEN")
 
-    def test_missing_us_row_uses_last_mark_when_sold(self):
+    def test_missing_us_row_without_exchange_record_stays_open(self):
+        # Regression (LAR -16.5 / CIN -6.5): closing at the last mark booked a win at the entry
+        # price and losses above $0. With no settlement or sale on Polymarket, wait.
         p = self.add("live", live=True, slug="gone")
         p.current_price = 0.72
         self.db.commit()
         results = reconcile_settled_live_positions(self.db, {}, client=FakeClient())
-        self.assertEqual(p.status, "CLOSED")
-        self.assertAlmostEqual(p.current_price, 0.72)
-        self.assertEqual(results[0]["status"], "closed (sold on Polymarket)")
+        self.assertEqual(results, [])
+        self.assertEqual(p.status, "OPEN")
+        self.assertAlmostEqual(p.quantity_held, 10.0)
 
     def test_polymarket_sell_closes_at_trade_price(self):
         p = self.add("live", live=True, qty=10, entry=0.40, slug="m1")

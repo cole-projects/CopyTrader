@@ -1,0 +1,127 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { getTraderComparison, type ComparedTrader } from "../lib/api";
+import { Banner, Card, Empty, Page, money, pnlClass, signedMoney, when } from "../components/ui";
+
+function pct(v: number | null | undefined) {
+  return v == null ? "—" : `${v > 0 ? "+" : ""}${v}%`;
+}
+
+const REASONS: Record<string, string> = {
+  PRICE_TOLERANCE: "price too far above his",
+  PRICE_TIMEOUT: "price never came back",
+  SIGNAL_EXPIRED: "seen too late",
+  BELOW_MIN_PRICE: "under 30¢",
+  EXPOSURE_LIMIT: "$70 cap full",
+  NO_US_MARKET: "not on Polymarket US",
+  UNSUPPORTED_MARKET_TYPE: "total or prop",
+  INSUFFICIENT_LIQUIDITY: "no US price",
+};
+
+export default function TradersPage() {
+  const [traders, setTraders] = useState<ComparedTrader[] | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = () =>
+      getTraderComparison()
+        .then((d) => !cancelled && (setTraders(d.traders), setFailed(false)))
+        .catch(() => !cancelled && setFailed(true));
+    load();
+    const timer = setInterval(load, 60000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, []);
+
+  return (
+    <Page title="Trader comparison" subtitle="Paper forward test: every trader copied at $3 under your live rules, from the same start date.">
+      <Banner tone="warn">
+        PAPER ONLY. These are simulated copies with no real money and they never change who you copy live.
+        Fewer than 100 closed bets is too few to tell skill from luck.
+      </Banner>
+      {!traders ? (
+        <Empty>{failed ? "Could not load the comparison." : "Loading…"}</Empty>
+      ) : traders.length === 0 ? (
+        <Empty>The paper forward test starts when this version is deployed.</Empty>
+      ) : (
+        <>
+          <Card title="Side by side" description="Closed paper bets only. The range is a rough 90% band for the return.">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[760px] text-left text-sm">
+                <thead className="text-xs text-gray-500">
+                  <tr>
+                    <th className="py-2 pr-4 font-medium">Trader</th>
+                    <th className="py-2 pr-4 font-medium">Bets</th>
+                    <th className="py-2 pr-4 font-medium">Won</th>
+                    <th className="py-2 pr-4 font-medium">P&L</th>
+                    <th className="py-2 pr-4 font-medium">Return</th>
+                    <th className="py-2 pr-4 font-medium">Range</th>
+                    <th className="py-2 pr-4 font-medium">Worst dip</th>
+                    <th className="py-2 pr-4 font-medium">Fees</th>
+                    <th className="py-2 font-medium">Copied</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {traders.map((t) => (
+                    <tr key={t.wallet}>
+                      <td className="py-2.5 pr-4">
+                        <p className="text-gray-900">{t.name}{t.benchmark && <span className="ml-2 rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600">live trader</span>}</p>
+                        <p className="text-xs text-gray-500">{t.days} days{t.enough_data ? "" : " · early"}</p>
+                      </td>
+                      <td className="py-2.5 pr-4 tabular-nums">{t.closed.bets}</td>
+                      <td className="py-2.5 pr-4 tabular-nums">{t.closed.bets ? `${Math.round((100 * t.closed.wins) / t.closed.bets)}%` : "—"}</td>
+                      <td className={`py-2.5 pr-4 tabular-nums ${t.closed.bets ? pnlClass(t.closed.pnl) : "text-gray-500"}`}>{t.closed.bets ? signedMoney(t.closed.pnl) : "—"}</td>
+                      <td className="py-2.5 pr-4 tabular-nums">{pct(t.closed.roi_pct)}</td>
+                      <td className="py-2.5 pr-4 tabular-nums text-gray-600">{t.roi_90_low == null ? "—" : `${t.roi_90_low}% to ${t.roi_90_high}%`}</td>
+                      <td className="py-2.5 pr-4 tabular-nums">{t.closed.bets ? money(t.max_drawdown) : "—"}</td>
+                      <td className="py-2.5 pr-4 tabular-nums text-gray-600">{money(t.closed.fees)}</td>
+                      <td className="py-2.5 tabular-nums">{t.copy_rate_pct == null ? "—" : `${t.copy_rate_pct}% of ${t.new_entries}`}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {traders.map((t) => (
+              <Card key={t.wallet} title={t.name} description={`Since ${when(t.started_at)} · ${t.open} open (${money(t.open_exposure)})`}>
+                <dl className="grid grid-cols-2 gap-3 text-sm">
+                  {(["nba", "nfl"] as const).map((s) => (
+                    <div key={s}>
+                      <dt className="text-gray-500">{s.toUpperCase()}</dt>
+                      <dd className="tabular-nums">{t.by_sport[s].bets ? `${signedMoney(t.by_sport[s].pnl)} · ${pct(t.by_sport[s].roi_pct)} · ${t.by_sport[s].bets} bets` : "—"}</dd>
+                    </div>
+                  ))}
+                  {(["moneyline", "spread"] as const).map((k) => (
+                    <div key={k}>
+                      <dt className="text-gray-500">{k === "moneyline" ? "Moneyline" : "Spread"}</dt>
+                      <dd className="tabular-nums">{t.by_type[k].bets ? `${signedMoney(t.by_type[k].pnl)} · ${pct(t.by_type[k].roi_pct)} · ${t.by_type[k].bets} bets` : "—"}</dd>
+                    </div>
+                  ))}
+                  <div>
+                    <dt className="text-gray-500">US price vs his</dt>
+                    <dd className="tabular-nums">{t.slippage_cents.median == null ? "—" : `${t.slippage_cents.median > 0 ? "+" : ""}${t.slippage_cents.median}¢ median`}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-gray-500">Exits</dt>
+                    <dd>{Object.entries(t.exits).map(([k, v]) => `${v} ${k === "SETTLED" ? "settled" : "on his sell"}`).join(", ") || "—"}</dd>
+                  </div>
+                </dl>
+                {t.skip_reasons.length > 0 && (
+                  <p className="mt-3 text-xs text-gray-500">
+                    Not copied: {t.skip_reasons.slice(0, 4).map((r) => `${r.count} ${REASONS[r.reason] ?? r.reason.toLowerCase()}`).join(", ")}
+                  </p>
+                )}
+              </Card>
+            ))}
+          </div>
+        </>
+      )}
+    </Page>
+  );
+}

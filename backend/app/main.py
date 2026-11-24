@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.routers import health, account, settings, latency, markets, diagnostics, positions, account_actions, paper_trading, source_monitoring, market_mappings, paper_executor, report
+from app.routers import health, account, settings, latency, markets, diagnostics, positions, account_actions, paper_trading, source_monitoring, market_mappings, paper_executor, report, live_ops
 from app.config import settings as app_settings
 
 app = FastAPI(
@@ -30,6 +30,23 @@ app.include_router(source_monitoring.router)
 app.include_router(market_mappings.router)
 app.include_router(paper_executor.router)
 app.include_router(report.router)
+app.include_router(live_ops.router)
+
+
+@app.on_event("startup")
+def start_research_paper_book() -> None:
+    """Paper-only forward test of other traders (separate tables, no order path)."""
+    from app.database import SessionLocal
+    from app.services import pnl_reconcile
+    from app.services.research_book import start_background
+
+    try:
+        start_background(SessionLocal)
+        pnl_reconcile.start_background(SessionLocal)
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).warning("Research paper book did not start", exc_info=True)
 
 
 @app.get("/")

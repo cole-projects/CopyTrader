@@ -1,5 +1,6 @@
 """Close positions. Paper positions close locally. Live positions are sold on Polymarket US first."""
 
+import logging
 import uuid
 from collections import defaultdict
 from datetime import datetime
@@ -9,6 +10,8 @@ from sqlalchemy.orm import Session
 from app.models.order import Fill, Position
 from app.services.close_number import assign_close_number
 from app.services.fees import net_exit_value
+
+logger = logging.getLogger(__name__)
 
 FILL_TYPES = {"EXECUTION_TYPE_FILL", "EXECUTION_TYPE_PARTIAL_FILL"}
 # Floating-point leftovers at or below this are not a real tracked holding.
@@ -131,7 +134,8 @@ def _mark_closed(
     """exit_fee: Polymarket's real fee for this lot ($0 at settlement). None = estimate (2%)."""
     gross = (position.quantity_held or 0) * exit_price
     exit_value = net_exit_value(gross) if exit_fee is None else max(0.0, gross - exit_fee)
-    pnl = exit_value - (position.entry_cost_usd or 0)
+    # Earlier partial sells already booked part of this lot's result; keep it in the total.
+    pnl = exit_value - (position.entry_cost_usd or 0) + (position.realized_pnl_usd or 0)
     db.add(
         Fill(
             id=str(uuid.uuid4()),
@@ -151,6 +155,8 @@ def _mark_closed(
     position.current_price = exit_price
     position.current_value_usd = exit_value
     position.pnl_usd = pnl
+    if exit_fee is not None:
+        position.exit_fee_usd = (position.exit_fee_usd or 0) + exit_fee
     close_number = assign_close_number(db, position)
     return {
         "position_id": position.id,
@@ -208,12 +214,25 @@ def close_live_market(db: Session, slug: str, positions: list[Position], client=
             db, positions, avg_yes, order_ref, "closed", fee_total=_sold_fee(response)
         )
 
+    if sold_qty > 0 and sold_qty + DUST_QTY >= local_held:
+        # Everything we track was sold; Polymarket's position read just hasn't caught up (or it
+        # also holds shares we don't track). Close at the real fill price instead of zeroing lots.
+        return _close_all_local(
+            db, positions, avg_yes, order_ref, "closed", fee_total=_sold_fee(response)
+        )
+
     if sold_qty > 0:
-        held = sum(p.quantity_held or 0 for p in positions) or 1
-        keep_ratio = max(0.0, 1 - sold_qty / held)
+        fee_total = _sold_fee(response)
+        now = datetime.utcnow()
         for p in positions:
-            p.quantity_held = (p.quantity_held or 0) * keep_ratio
-            p.entry_cost_usd = (p.entry_cost_usd or 0) * keep_ratio
+            lot = abs(p.quantity_held or 0)
+            sold_here = sold_qty * (lot / local_held) if local_held else 0.0
+            if avg_yes is None or sold_here <= DUST_QTY:
+                continue
+            price = round(1 - avg_yes, 4) if _is_no(p.outcome, p.us_market_id) else avg_yes
+            book_partial_sale(
+                db, p, sold_here, price, _lot_fee(fee_total, sold_here, sold_qty), now, order_ref
+            )
         db.commit()
         return [
             _failed(p, f"Only part sold ({sold_qty:g} contracts). The rest is still open.", "partial")
@@ -312,21 +331,33 @@ SELL_INTENTS = {"ORDER_INTENT_SELL_LONG", "ORDER_INTENT_SELL_SHORT"}
 SELL_ACTIONS = {"ORDER_ACTION_SELL"}
 
 
-def _activities(client, activity_type: str) -> list[dict]:
+def _activities(client, activity_type: str, slugs: list[str] | None = None) -> list[dict]:
+    """Recent account activity, plus each listed market's own history.
+
+    The account-wide feed only returns the latest 50 rows, so an older settlement or sale
+    was missed and the lot was closed at its last mark instead. Asking per market finds it.
+    """
     if client is None:
         return []
+    rows: list[dict] = []
     try:
         payload = client.get_activities(types=activity_type, limit=50)
+        rows.extend(payload.get("activities") or [])
     except Exception:
-        return []
-    rows = payload.get("activities") or []
+        pass
+    for slug in sorted({s for s in slugs or [] if s}):
+        try:
+            payload = client.get_activities(types=activity_type, market_slug=slug, limit=50)
+        except Exception:
+            continue
+        rows.extend(payload.get("activities") or [])
     return [row for row in rows if isinstance(row, dict)]
 
 
-def load_resolutions(client, slugs: list[str]) -> dict[str, dict]:
+def load_resolutions(client, slugs: list[str], per_market: bool = False) -> dict[str, dict]:
     wanted = {slug for slug in slugs if slug}
     found: dict[str, dict] = {}
-    for activity in _activities(client, "ACTIVITY_TYPE_POSITION_RESOLUTION"):
+    for activity in _activities(client, "ACTIVITY_TYPE_POSITION_RESOLUTION", list(wanted) if per_market else None):
         resolution = unwrap_resolution(activity)
         slug = resolution.get("marketSlug")
         if slug in wanted and slug not in found:
@@ -361,10 +392,15 @@ def outcome_exit_price(trade: dict, outcome: str | None, slug: str | None = None
     return round(yes_price, 4)
 
 
-def load_exit_prices(client, slugs: list[str], outcome_by_slug: dict[str, str | None]) -> dict[str, float]:
+def load_exit_prices(
+    client,
+    slugs: list[str],
+    outcome_by_slug: dict[str, str | None],
+    activities: list[dict] | None = None,
+) -> dict[str, float]:
     wanted = {slug for slug in slugs if slug}
     found: dict[str, float] = {}
-    for activity in _activities(client, "ACTIVITY_TYPE_TRADE"):
+    for activity in activities if activities is not None else _activities(client, "ACTIVITY_TYPE_TRADE"):
         trade = activity.get("trade") or {}
         slug = trade.get("marketSlug")
         if slug not in wanted or slug in found or not is_exit_trade(trade):
@@ -379,12 +415,14 @@ def _outcome_side(outcome: str | None, slug: str | None) -> str:
     return "NO" if held_no_outcome(outcome, slug) else "YES"
 
 
-def load_exit_fees(client, slugs: list[str]) -> dict[tuple[str, str], tuple[float, float]]:
+def load_exit_fees(
+    client, slugs: list[str], activities: list[dict] | None = None
+) -> dict[tuple[str, str], tuple[float, float]]:
     """(slug, outcome side) -> (Polymarket sell commission $, shares sold) from recent trades."""
     wanted = {slug for slug in slugs if slug}
     fees: dict[tuple[str, str], list[float]] = {}
     seen: set[str] = set()
-    for activity in _activities(client, "ACTIVITY_TYPE_TRADE"):
+    for activity in activities if activities is not None else _activities(client, "ACTIVITY_TYPE_TRADE"):
         trade = activity.get("trade") or {}
         for leg in ("aggressorExecution", "passiveExecution"):
             execution = trade.get(leg) or {}
@@ -405,7 +443,63 @@ def load_exit_fees(client, slugs: list[str]) -> dict[tuple[str, str], tuple[floa
     return {key: (fee, shares) for key, (fee, shares) in fees.items()}
 
 
-def _reduce_live_position(db: Session, position: Position, remaining: float, exit_price: float, now: datetime) -> dict:
+def book_partial_sale(
+    db: Session,
+    position: Position,
+    sold: float,
+    exit_price: float,
+    exit_fee: float | None,
+    now: datetime,
+    order_ref: str,
+) -> float:
+    """Sell part of a lot: record the fill, shrink the lot, and keep the P&L on the part sold.
+
+    Returns the P&L booked. Before this existed the sold part's cost was dropped with no result kept.
+    """
+    held = abs(position.quantity_held or 0)
+    sold = min(max(0.0, sold), held)
+    if sold <= DUST_QTY or held <= 0:
+        return 0.0
+    share = sold / held
+    cost_sold = (position.entry_cost_usd or 0) * share
+    gross = sold * exit_price
+    proceeds = net_exit_value(gross) if exit_fee is None else max(0.0, gross - exit_fee)
+    booked = proceeds - cost_sold
+    db.add(
+        Fill(
+            id=str(uuid.uuid4()),
+            order_request_id=order_ref,
+            us_market_id=position.us_market_id,
+            outcome=position.outcome,
+            side="SELL",
+            quantity=sold,
+            fill_price=exit_price,
+            fill_amount_usd=proceeds,
+            is_partial="yes",
+            filled_at=now,
+        )
+    )
+    remaining = held - sold
+    if position.entry_fee_usd is not None:
+        position.entry_fee_usd = position.entry_fee_usd * (1 - share)
+    position.quantity_held = remaining
+    position.entry_cost_usd = (position.entry_cost_usd or 0) - cost_sold
+    position.realized_pnl_usd = (position.realized_pnl_usd or 0) + booked
+    if exit_fee is not None:
+        position.exit_fee_usd = (position.exit_fee_usd or 0) + exit_fee
+    position.current_price = exit_price
+    position.current_value_usd = remaining * exit_price
+    return booked
+
+
+def _reduce_live_position(
+    db: Session,
+    position: Position,
+    remaining: float,
+    exit_price: float,
+    now: datetime,
+    exit_fee: float | None = None,
+) -> dict:
     held = position.quantity_held or 0
     sold = max(0.0, held - remaining)
     if sold <= 1e-9:
@@ -415,25 +509,7 @@ def _reduce_live_position(db: Session, position: Position, remaining: float, exi
             "live": True,
             "status": "unchanged",
         }
-    ratio = remaining / held if held else 0.0
-    db.add(
-        Fill(
-            id=str(uuid.uuid4()),
-            order_request_id=f"us_sell_{position.id}",
-            us_market_id=position.us_market_id,
-            outcome=position.outcome,
-            side="SELL",
-            quantity=sold,
-            fill_price=exit_price,
-            fill_amount_usd=sold * exit_price,
-            is_partial="yes",
-            filled_at=now,
-        )
-    )
-    position.quantity_held = remaining
-    position.entry_cost_usd = (position.entry_cost_usd or 0) * ratio
-    position.current_price = exit_price
-    position.current_value_usd = remaining * exit_price
+    book_partial_sale(db, position, sold, exit_price, exit_fee, now, f"us_sell_{position.id}")
     return {
         "position_id": position.id,
         "market": position.us_market_id,
@@ -452,15 +528,27 @@ def reconcile_settled_live_positions(
     live = db.query(Position).filter_by(status="OPEN", is_live=True).all()
     if not live:
         return []
+
+    def needs_action(p: Position) -> bool:
+        us_qty = _us_qty(us_positions.get(p.us_market_id))
+        if _is_dust(p.quantity_held):
+            return us_qty <= DUST_QTY
+        return us_qty + DUST_QTY < (p.quantity_held or 0)
+
+    # Only markets where Polymarket holds less than we track need a lookup.
+    slugs = sorted({p.us_market_id for p in live if needs_action(p) and p.us_market_id})
+    if not slugs:
+        return []
     client = client if client is not None else _client()
-    slugs = [p.us_market_id for p in live]
-    resolutions = load_resolutions(client, slugs)
+    resolutions = load_resolutions(client, slugs, per_market=True)
+    trades = _activities(client, "ACTIVITY_TYPE_TRADE", slugs)
     sells = load_exit_prices(
         client,
         slugs,
         {p.us_market_id: p.outcome for p in live},
+        activities=trades,
     )
-    sell_fees = load_exit_fees(client, slugs)
+    sell_fees = load_exit_fees(client, slugs, activities=trades)
     local_qty_by_side: dict[tuple[str, str], float] = {}
     for p in live:
         key = (p.us_market_id, _outcome_side(p.outcome, p.us_market_id))
@@ -495,10 +583,15 @@ def reconcile_settled_live_positions(
                     sold_share = min(1.0, sold / (local_qty_by_side.get(key) or local_qty))
                     exit_fee = fee_total / sold * local_qty * sold_share
         if exit_price is None:
-            short = held_no_outcome(position.outcome, position.us_market_id) or is_short_resolution(
-                resolution
-            )
-            if short and not local_dust:
+            if not local_dust:
+                # No settlement and no sale on Polymarket for this market. Closing at the last mark
+                # booked wins at the entry price and losses above zero; wait for the exchange record.
+                logger.info(
+                    "Live lot %s on %s: Polymarket holds less but shows no settlement or sale yet; "
+                    "leaving it open until it does",
+                    position.id,
+                    position.us_market_id,
+                )
                 continue
             exit_price = position.current_price if position.current_price is not None else 0.0
         if us_qty <= DUST_QTY:
@@ -519,7 +612,7 @@ def reconcile_settled_live_positions(
             result["status"] = label
             results.append(result)
         else:
-            results.append(_reduce_live_position(db, position, us_qty, exit_price, now))
+            results.append(_reduce_live_position(db, position, us_qty, exit_price, now, exit_fee=exit_fee))
     if results:
         db.commit()
     return results

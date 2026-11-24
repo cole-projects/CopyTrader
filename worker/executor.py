@@ -334,6 +334,7 @@ class LiveExecutor:
 
     def __init__(self, db: Session):
         self.db = db
+        self.last_skip: str | None = None  # why the last execute_signal sent or filled nothing
 
     def execute_signal(
         self,
@@ -351,23 +352,28 @@ class LiveExecutor:
         minimum_qty: float | None = None,
         current_us_price: float | None = None,
     ) -> dict | None:
+        self.last_skip = None
         mode = read_execution_mode()
         if not mode.allows_live_orders:
             logger.error("Refusing live order because paper mode is on or live trading is off.")
+            self.last_skip = "LIVE_DISARMED"
             return None
         if (side or "").upper() != "BUY":
             logger.error("Refusing live sell order. Exits go through the close-position path only.")
+            self.last_skip = "SELL_NOT_COPIED"
             return None
 
         key_id = (settings.polymarket_key_id or "").strip()
         secret = (settings.polymarket_secret_key or "").strip()
         if not key_id or not secret:
             logger.error("Refusing live order because Polymarket US keys are not configured.")
+            self.last_skip = "NO_API_KEYS"
             return None
 
         outcome_key = normalize_outcome(outcome)
         if outcome_key is None:
             logger.info("Live order skipped: only Yes and No outcomes can be copied")
+            self.last_skip = "OUTCOME_NOT_SUPPORTED"
             return None
 
         strategy = self.db.query(StrategySettings).filter_by(id="singleton").first()
@@ -385,6 +391,7 @@ class LiveExecutor:
         )
         if kelly_skip or stake <= 0:
             logger.info("Live order skipped: %s", kelly_skip or "KELLY_NO_EDGE")
+            self.last_skip = kelly_skip or "KELLY_NO_EDGE"
             return None
         order_body = build_live_order(
             market_slug=us_market_id,
@@ -398,6 +405,7 @@ class LiveExecutor:
         )
         if order_body is None:
             logger.info("Live order skipped: price, size, or outcome is outside the safety limits")
+            self.last_skip = "ORDER_OUTSIDE_LIMITS"
             return None
 
         identity = transaction_hash or international_market_id
@@ -405,6 +413,7 @@ class LiveExecutor:
         existing = self.db.query(OrderRequest).filter_by(id=order_id).first()
         if existing:
             logger.info("This trade already has an order record. Not sending another.")
+            self.last_skip = "DUPLICATE_ORDER"
             return None
 
         submitted_at = datetime.utcnow()
@@ -429,11 +438,13 @@ class LiveExecutor:
             order.status = "REJECTED"
             self.db.commit()
             logger.warning(f"Polymarket US rejected the order ({exc.status_code})")
+            self.last_skip = f"EXCHANGE_REJECTED_{exc.status_code}"
             return None
         except Exception:
             order.status = "UNCERTAIN"
             self.db.commit()
             logger.error("Order request did not return a confirmed result. Not retrying.")
+            self.last_skip = "ORDER_UNCONFIRMED"
             return None
 
         return self._record_fill(
@@ -469,6 +480,8 @@ class LiveExecutor:
         filled_qty = 0.0
         yes_notional = 0.0
         yes_shares = 0.0
+        entry_fee = None
+        fee_ids: set = set()
         state = None
         for execution in response.get("executions") or []:
             nested = execution.get("order") or {}
@@ -489,6 +502,10 @@ class LiveExecutor:
             if shares > 0:
                 yes_shares += shares
                 yes_notional += shares * yes_px
+            fee = _money(execution.get("commissionNotionalCollected"))
+            if fee is not None and execution.get("id") not in fee_ids:
+                fee_ids.add(execution.get("id"))
+                entry_fee = (entry_fee or 0.0) + fee
 
         order.exchange_order_id = response.get("id")
         order.acknowledged_at = datetime.utcnow()
@@ -509,6 +526,7 @@ class LiveExecutor:
             order.status = "CANCELED" if saw_terminal else "UNCERTAIN"
             self.db.commit()
             logger.info(f"Live order {order.exchange_order_id} did not fill ({state})")
+            self.last_skip = "NOT_FILLED_" + (order.status or "UNKNOWN")
             return None
 
         if yes_shares > 0:
@@ -516,7 +534,9 @@ class LiveExecutor:
         else:
             avg_yes = order.limit_price
         fill_price = avg_yes if outcome_key == "yes" else round(1 - avg_yes, 4)
-        cost = filled_qty * fill_price
+        # Spent = shares x price + Polymarket's buy commission. Before, the fee was only added
+        # when the dashboard later synced costs, so lots that closed first left it out.
+        cost = filled_qty * fill_price + (entry_fee or 0.0)
         now = datetime.utcnow()
         fill_id = str(uuid.uuid4())
         position_id = str(uuid.uuid4())
@@ -529,6 +549,7 @@ class LiveExecutor:
                 filled_qty=filled_qty,
                 fill_price=fill_price,
                 cost=cost,
+                entry_fee=entry_fee,
                 state=state,
                 now=now,
                 source_trader_wallet=source_trader_wallet,
@@ -549,11 +570,13 @@ class LiveExecutor:
                 saved.exchange_order_id = response.get("id")
                 self.db.commit()
             logger.error("Fill was reported but could not be saved. Not retrying.")
+            self.last_skip = "FILL_NOT_SAVED"
             return None
 
         logger.info(
             f"Live trade filled: {order.exchange_order_id} | "
             f"{side} {filled_qty:.2f} @ ${fill_price:.4f} | Cost: ${cost:.2f}"
+            f" (fee ${entry_fee or 0:.2f})"
         )
         return {
             "position_id": position_id,
@@ -587,6 +610,7 @@ class LiveExecutor:
         detected_at: datetime | None,
         source_event_id: str | None,
         stake: float,
+        entry_fee: float | None = None,
     ) -> None:
         self.db.add(
             Fill(
@@ -613,6 +637,7 @@ class LiveExecutor:
                 entry_price=fill_price,
                 current_price=fill_price,
                 entry_cost_usd=cost,
+                entry_fee_usd=entry_fee,
                 current_value_usd=cost,
                 pnl_usd=0.0,
                 status="OPEN",
@@ -666,3 +691,15 @@ class LiveExecutor:
         )
         order.status = "FILLED"
         self.db.commit()
+
+
+def _money(value) -> float | None:
+    """Polymarket amount ({"value": "0.07"} or a plain number) as a float."""
+    if isinstance(value, dict):
+        value = value.get("value")
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None

@@ -73,6 +73,10 @@ class Position(Base):
     entry_cost_usd = Column(Float)
     current_value_usd = Column(Float, nullable=True)
     pnl_usd = Column(Float, nullable=True)
+    # Polymarket's buy and sell commissions, and P&L already booked by partial sells.
+    entry_fee_usd = Column(Float, nullable=True)
+    exit_fee_usd = Column(Float, nullable=True)
+    realized_pnl_usd = Column(Float, nullable=True)
 
     status = Column(String(50), default="OPEN")
     is_live = Column(Boolean, default=False, nullable=False, server_default="false")

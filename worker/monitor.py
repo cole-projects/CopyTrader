@@ -1,11 +1,16 @@
+import calendar
 import logging
 import httpx
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 from app.models.signal import SourceTradeEvent as SourceTradeEventModel
 from app.models.trader import TraderCursor
 
 logger = logging.getLogger(__name__)
+
+# How far behind the newest trade seen to keep looking for late-indexed trades.
+LOOKBACK_SECONDS = 120
+MAX_PAGES = 5
 
 POLYMARKET_DATA_API = "https://data-api.polymarket.com"
 
@@ -16,10 +21,14 @@ class SourceTradeMonitor:
         self.client = httpx.Client()
         self.api_base = POLYMARKET_DATA_API
 
-    def monitor_wallet(self, wallet_address: str, limit: int = 100) -> list[dict]:
+    def monitor_wallet(self, wallet_address: str, limit: int = 500) -> list[dict]:
         """
         Poll wallet activity from Polymarket Data API.
         Returns list of new trade events detected since last cursor.
+
+        Re-reads the last LOOKBACK_SECONDS before the watermark: Polymarket can index a trade a few
+        seconds after a newer one, and those used to be skipped for good. Events are stored by id,
+        so a trade seen twice is only reported once. Pages through bursts larger than one page.
         """
         watermark = self._get_watermark(wallet_address)
 
@@ -28,6 +37,8 @@ class SourceTradeMonitor:
                 "user": wallet_address,
                 "limit": limit,
             }
+            if watermark is not None:
+                params["start"] = max(0, calendar.timegm(watermark.timetuple()) - LOOKBACK_SECONDS)
 
             logger.info(
                 f"Polling {wallet_address} "
@@ -41,7 +52,23 @@ class SourceTradeMonitor:
             )
             response.raise_for_status()
             data = response.json()
-            activities = data.get("data", [])
+            activities = list(data.get("data", []))
+            pages = 1
+            while (
+                watermark is not None
+                and pages < MAX_PAGES
+                and (data.get("pagination") or {}).get("has_more")
+                and (data.get("pagination") or {}).get("next_cursor")
+            ):
+                response = self.client.get(
+                    f"{self.api_base}/v2/activity",
+                    params={**params, "cursor": data["pagination"]["next_cursor"]},
+                    timeout=10.0,
+                )
+                response.raise_for_status()
+                data = response.json()
+                activities.extend(data.get("data", []))
+                pages += 1
 
             # The feed is newest-first. The first poll only records where we started
             # so existing history is not treated as new trades.
@@ -56,11 +83,13 @@ class SourceTradeMonitor:
 
             events = []
             newest_seen = watermark
-            for activity in activities:
+            oldest_allowed = watermark - timedelta(seconds=LOOKBACK_SECONDS)
+            # Oldest first, so trades are acted on in the order he made them.
+            for activity in sorted(activities, key=lambda a: a.get("timestamp") or 0):
                 if activity.get("type") != "TRADE":
                     continue
                 event = self._parse_trade_activity(activity, wallet_address)
-                if not event or event["source_timestamp"] <= watermark:
+                if not event or event["source_timestamp"] < oldest_allowed:
                     continue
                 if event["source_timestamp"] > newest_seen:
                     newest_seen = event["source_timestamp"]

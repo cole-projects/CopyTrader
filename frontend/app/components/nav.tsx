@@ -7,7 +7,10 @@ import { getBalance } from "@/lib/api";
 
 const links = [
   { href: "/account", label: "Account" },
+  { href: "/live", label: "Live" },
+  { href: "/performance", label: "Performance" },
   { href: "/sports", label: "NBA vs NFL" },
+  { href: "/traders", label: "Traders" },
   { href: "/paper-account", label: "Paper" },
   { href: "/settings", label: "Settings" },
   { href: "/latency", label: "Latency Lab" },

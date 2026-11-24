@@ -23,6 +23,7 @@ from app.services.position_marks import sync_exchange_holdings
 from monitor import SourceTradeMonitor
 from matcher import MarketMatcher
 from risk import RiskEngine
+from decision_log import classify, log_decision
 from executor import LiveExecutor, PaperExecutor
 from pricing import executable_outcome_price, normalize_outcome
 
@@ -64,6 +65,7 @@ def _retry_live_price_waits(db, matcher, risk_engine, live_executor, execution_m
                 item.get("outcome"),
                 age,
             )
+            log_decision(event, item["wallet"], "EXPIRED", "PRICE_TIMEOUT")
             _PRICE_WAITS.pop(key, None)
             continue
         verified = matcher.verify_and_map(
@@ -107,6 +109,8 @@ def _retry_live_price_waits(db, matcher, risk_engine, live_executor, execution_m
                     outcome,
                     risk_eval.reason_code,
                 )
+                log_decision(event, item["wallet"], "SKIPPED", risk_eval.reason_code,
+                             details="while waiting for price", us_quote=quote)
                 _PRICE_WAITS.pop(key, None)
             continue
         execution = live_executor.execute_signal(
@@ -127,6 +131,17 @@ def _retry_live_price_waits(db, matcher, risk_engine, live_executor, execution_m
             tick_size=verified.tick_size,
             minimum_qty=verified.minimum_qty,
             current_us_price=quote,
+        )
+        log_decision(
+            event,
+            item["wallet"],
+            "EXECUTED" if execution else "FAILED",
+            None if execution else (live_executor.last_skip or "NOT_FILLED"),
+            details="after price recovered",
+            us_market_id=verified.us_market_id,
+            us_quote=quote,
+            stake=(risk_eval.details or {}).get("fixed_stake"),
+            execution=execution,
         )
         _PRICE_WAITS.pop(key, None)
         if execution:
@@ -355,6 +370,14 @@ def main():
                             f"${source_price} ({outcome}) "
                             f"→ NO_MARKET_MATCH"
                         )
+                        sport, kind, _ = classify(event.get("slug"))
+                        if sport == "other":
+                            reason = "NOT_NBA_NFL"
+                        elif kind not in ("moneyline", "spread"):
+                            reason = "UNSUPPORTED_MARKET_TYPE"
+                        else:
+                            reason = "NO_MARKET_MATCH"
+                        log_decision(event, test_wallet, "SKIPPED", reason)
                         continue
 
                     if verified.outcome:
@@ -367,9 +390,12 @@ def main():
                             f"${source_price} ({outcome}) "
                             f"→ OUTCOME_NOT_SUPPORTED"
                         )
+                        log_decision(event, test_wallet, "SKIPPED", "OUTCOME_NOT_SUPPORTED",
+                                     us_market_id=verified.us_market_id)
                         continue
 
                     if (event.get("side") or "").upper() == "SELL":
+                        log_decision(event, test_wallet, "SOURCE_EXIT", None, us_market_id=verified.us_market_id)
                         handle_source_exit(
                             db,
                             event,
@@ -392,6 +418,8 @@ def main():
                             f"${source_price} ({outcome}) "
                             f"→ INSUFFICIENT_LIQUIDITY"
                         )
+                        log_decision(event, test_wallet, "SKIPPED", "INSUFFICIENT_LIQUIDITY",
+                                     us_market_id=verified.us_market_id)
                         continue
 
                     risk_eval = risk_engine.evaluate(
@@ -433,6 +461,15 @@ def main():
                                 f"${source_price} ({outcome}) "
                                 f"→ {risk_eval.reason_code}"
                             )
+                        log_decision(
+                            event,
+                            test_wallet,
+                            "WAITING" if wait_on_price else "SKIPPED",
+                            risk_eval.reason_code,
+                            details=(risk_eval.details or {}).get("message") or risk_eval.details,
+                            us_market_id=verified.us_market_id,
+                            us_quote=quote,
+                        )
                         continue
 
                     if execution_mode.allows_live_orders:
@@ -456,6 +493,16 @@ def main():
                             current_us_price=quote,
                         )
                         label = "LIVE"
+                        log_decision(
+                            event,
+                            test_wallet,
+                            "EXECUTED" if execution else "FAILED",
+                            None if execution else (live_executor.last_skip or "NOT_FILLED"),
+                            us_market_id=verified.us_market_id,
+                            us_quote=quote,
+                            stake=(risk_eval.details or {}).get("fixed_stake"),
+                            execution=execution,
+                        )
                     else:
                         execution = paper_executor.execute_signal(
                             source_trader_wallet=test_wallet,

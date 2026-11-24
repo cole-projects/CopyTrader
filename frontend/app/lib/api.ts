@@ -704,3 +704,130 @@ export async function getSportsReport(): Promise<SportsReport> {
   if (!res.ok) throw new Error("Failed to load the sports report");
   return res.json();
 }
+
+// ---- Live ops (all numbers come from /api/live/*) ------------------------------------------
+export interface LiveLot {
+  id: string;
+  market: string;
+  sport: Sport | null;
+  type: "moneyline" | "spread";
+  opened_at: string | null;
+  closed_at: string | null;
+  entry_price: number | null;
+  cost: number;
+  entry_fee: number | null;
+  status: string;
+  pnl: number | null;
+  recorded_pnl: number | null;
+  confirmed: boolean;
+}
+
+export interface LiveOverview {
+  trader: { name: string; wallet: string }[];
+  mode: "live" | "paper";
+  mode_label: string;
+  paused: boolean;
+  sizing_mode: string | null;
+  sizing_label: string;
+  stake_usd: number | null;
+  exposure_usd: number;
+  max_exposure_usd: number | null;
+  price_tolerance_cents: number | null;
+  max_signal_age_seconds: number | null;
+  min_entry_price_cents: number | null;
+  copy_source_exits: boolean | null;
+  price_recovery: boolean | null;
+  recent_executions: LiveLot[];
+  recent_failures: { at: string | null; market: string | null; reason: string | null; source_price: number | null; us_quote: number | null }[];
+  decision_log_ready: boolean;
+}
+
+export interface Spread3 { n: number; median: number | null; p95: number | null; p99: number | null; max: number | null }
+
+export interface ExecutionAnalytics {
+  since: string;
+  days: number;
+  fills: number;
+  latency: { key: string; label: string; meaning: string; seconds: Spread3 }[];
+  slippage_cents: Spread3 & { mean: number | null; same_or_better_pct: number | null };
+  decisions: {
+    ready: boolean;
+    since: string | null;
+    signals?: number;
+    buys?: number;
+    sells?: number;
+    nba_nfl_buys?: number;
+    by_decision?: Record<string, number>;
+    fill_rate_pct?: number | null;
+    orders_sent?: number;
+    skip_reasons?: { reason: string; count: number }[];
+    nba_nfl_skip_reasons?: { reason: string; count: number }[];
+    recent?: {
+      at: string | null; market: string | null; sport: string | null; type: string | null; side: string | null;
+      his_price: number | null; us_quote: number | null; fill_price: number | null; stake: number | null;
+      exposure: number | null; decision: string; reason: string | null; detected_after_s: number | null;
+    }[];
+  };
+}
+
+export interface PerfTotals { bets: number; wins: number; pnl: number; staked: number; roi_pct: number | null; fees: number }
+export interface PerfSplit { all: PerfTotals; by_sport: Record<Sport, PerfTotals>; by_type: Record<string, PerfTotals> }
+
+export interface Performance {
+  since: string;
+  reconciled_at: string | null;
+  confirmed_lots: number;
+  closed_lots: number;
+  recorded: PerfSplit;
+  corrected: PerfSplit;
+  corrections: { market: string; issues: string[]; recorded: number; exchange: number; difference: number }[];
+  realized_pnl: number;
+  unrealized_pnl: number;
+  open_lots: number;
+  open_cost: number;
+  simulated: (PerfTotals & { label: string; since: string | null }) | null;
+  reconcile: { running: boolean; error: string | null };
+}
+
+export interface ComparedTrader {
+  name: string;
+  wallet: string;
+  benchmark: boolean;
+  started_at: string | null;
+  days: number;
+  signals: number;
+  new_entries: number;
+  paper_fills: number;
+  copy_rate_pct: number | null;
+  skip_reasons: { reason: string; count: number }[];
+  closed: PerfTotals;
+  by_sport: Record<Sport, PerfTotals>;
+  by_type: Record<"moneyline" | "spread", PerfTotals>;
+  exits: Record<string, number>;
+  open: number;
+  open_exposure: number;
+  max_drawdown: number;
+  slippage_cents: { median: number | null; mean: number | null };
+  roi_90_low: number | null;
+  roi_90_high: number | null;
+  enough_data: boolean;
+}
+
+async function getJson<T>(path: string, what: string): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`Failed to load ${what}`);
+  return res.json();
+}
+
+export const getLiveOverview = () => getJson<LiveOverview>("/api/live/overview", "live trading");
+export const getExecutionAnalytics = (days = 14) =>
+  getJson<ExecutionAnalytics>(`/api/live/execution?days=${days}`, "execution analytics");
+export const getPerformance = () => getJson<Performance>("/api/live/performance", "performance");
+export const getTraderComparison = () =>
+  getJson<{ ready: boolean; label?: string; traders: ComparedTrader[] }>("/api/live/comparison", "trader comparison");
+
+export async function runReconcile(): Promise<{ started: boolean }> {
+  const res = await fetch(`${API_BASE}/api/live/reconcile`, { method: "POST" });
+  if (!res.ok) throw new Error("Could not start the check");
+  return res.json();
+}
