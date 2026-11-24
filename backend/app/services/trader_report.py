@@ -19,6 +19,7 @@ served from memory; closing prices are cached in the closing_prices table once t
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -52,6 +53,29 @@ BANDS = (  # (minimum score, label)
 )
 
 
+# ---------------------------------------------------------------- sports
+
+SPORTS = ("nba", "nfl")
+_LEAGUE = re.compile(r"(?:^|[-_/])(nba|nfl)(?:[-_/]|$)", re.I)
+
+
+def sport_of(slug: str | None) -> str | None:
+    found = _LEAGUE.search(slug or "")
+    return found.group(1).casefold() if found else None
+
+
+def bet_type(slug: str | None) -> str:
+    """US slugs: aec- = game (moneyline), asc- = spread. International: '-spread-' in the slug."""
+    text = (slug or "").casefold()
+    if text.startswith("asc-") or "-spread" in text or re.search(r"-(?:pos|neg)-\d+pt\d+$", text):
+        return "spread"
+    return "moneyline"
+
+
+def by_sport(bets: list[dict], summarize) -> dict:
+    return {sport: summarize([b for b in bets if sport_of(b.get("market")) == sport]) for sport in SPORTS}
+
+
 # ---------------------------------------------------------------- scoring
 
 def clv_score(avg_cents: float | None) -> int | None:
@@ -67,6 +91,11 @@ def score_band(score: int | None) -> str | None:
         if score >= floor:
             return label
     return "Bad"
+
+
+def _sport_clv(bets: list[dict]) -> dict:
+    summary = summarize_clv(bets, {})
+    return {k: summary[k] for k in ("score", "band", "bets", "avg_clv_cents", "beat_close_pct", "confident")}
 
 
 def summarize_clv(bets: list[dict], skipped: dict[str, int]) -> dict:
@@ -227,6 +256,7 @@ def his_clv(db: Session, client: httpx.Client, wallet: str, now: datetime | None
         })
     summary = summarize_clv(bets, skipped)
     summary["window_days"] = HIS_DAYS
+    summary["by_sport"] = by_sport(bets, _sport_clv)
     return summary
 
 
@@ -275,7 +305,9 @@ def our_clv(db: Session, client: httpx.Client, now: datetime | None = None) -> d
             "clv_cents": round((close - position.entry_price) * 100, 2),
             "game_start": iso_utc(start),
         })
-    return summarize_clv(bets, skipped)
+    summary = summarize_clv(bets, skipped)
+    summary["by_sport"] = by_sport(bets, _sport_clv)
+    return summary
 
 
 def slippage_report(db: Session) -> dict:
@@ -300,6 +332,13 @@ def slippage_report(db: Session) -> dict:
             "our_roi_pct": round(100 * position.pnl_usd / cost, 1),
             "his_roi_pct": round(100 * (exit_per_share / his - 1), 1),
         })
+    report = _slippage_totals(rows)
+    report["recent"] = sorted(rows, key=lambda r: r["opened_at"] or "", reverse=True)[:30]
+    report["by_sport"] = by_sport(rows, _slippage_totals)
+    return report
+
+
+def _slippage_totals(rows: list[dict]) -> dict:
     staked = sum(r["stake"] for r in rows)
     ours = sum(r["our_pnl"] for r in rows)
     at_his = sum(r["pnl_at_his_price"] for r in rows)
@@ -313,7 +352,6 @@ def slippage_report(db: Session) -> dict:
         "his_roi_pct": round(100 * at_his / staked, 1) if staked else None,
         "avg_cents_worse": round(mean(r["cents_worse"] for r in rows), 2) if rows else None,
         "worse_price_pct": round(100 * sum(r["cents_worse"] > 0 for r in rows) / len(rows)) if rows else None,
-        "recent": sorted(rows, key=lambda r: r["opened_at"] or "", reverse=True)[:30],
     }
 
 

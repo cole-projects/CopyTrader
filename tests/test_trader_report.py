@@ -182,5 +182,60 @@ class OurClvTests(unittest.TestCase):
         self.assertEqual(result["skipped"]["in_game"], 1)
 
 
+class SportTests(unittest.TestCase):
+    def test_sport_and_bet_type_from_slugs(self):
+        self.assertEqual(tr.sport_of("aec-nba-den-ind-2026-11-07"), "nba")
+        self.assertEqual(tr.sport_of("nfl-chi-det-2026-11-23-spread-home-3pt5"), "nfl")
+        self.assertIsNone(tr.sport_of("mlb-nyy-bos-2026-11-23"))
+        self.assertEqual(tr.bet_type("aec-nfl-kc-atl-2026-11-15"), "moneyline")
+        self.assertEqual(tr.bet_type("asc-nfl-kc-atl-2026-11-15-pos-1pt5"), "spread")
+        self.assertEqual(tr.bet_type("nba-okc-mia-2026-11-22-spread-home-4pt5"), "spread")
+        self.assertEqual(tr.bet_type("nba-okc-mia-2026-11-22"), "moneyline")
+
+    def test_scores_and_delay_cost_split_by_sport(self):
+        db = _db()
+        _copied(db, 0.52, 0.50, 1.0, START - timedelta(hours=1), market="aec-nfl-chi-det-2026-11-23")
+        _copied(db, 0.40, 0.40, -3.0, START - timedelta(hours=2), market="aec-nba-den-ind-2026-11-23")
+        slip = tr.slippage_report(db)["by_sport"]
+        self.assertEqual((slip["nfl"]["bets"], slip["nba"]["bets"]), (1, 1))
+        self.assertEqual(slip["nba"]["delay_cost"], 0.0)
+        ours = tr.our_clv(db, _client([]), now=NOW)["by_sport"]
+        self.assertEqual((ours["nfl"]["bets"], ours["nba"]["bets"]), (1, 1))
+
+
+class SportStatsTests(unittest.TestCase):
+    def test_live_results_by_sport_type_price_and_day(self):
+        from app.services.sport_stats import sport_stats
+
+        db = _db()
+        day1, day2 = datetime(2026, 11, 22, 20, 0), datetime(2026, 11, 23, 20, 0)
+        rows = [  # market, entry, cost, pnl, closed
+            ("aec-nfl-chi-det-2026-11-22", 0.60, 3.0, 2.0, day1),
+            ("asc-nfl-chi-det-2026-11-22-neg-3pt5", 0.45, 3.0, -3.0, day1),
+            ("aec-nba-den-ind-2026-11-23", 0.25, 2.0, -2.0, day2),
+            ("aec-nba-lal-bos-2026-11-23", 0.55, 3.0, 2.5, day2),
+        ]
+        for i, (market, entry, cost, pnl, closed) in enumerate(rows):
+            db.add(Position(id=f"p{i}", source_trader_wallet=WALLET, us_market_id=market, outcome="Yes", side="BUY",
+                            quantity_held=0, entry_price=entry, entry_cost_usd=cost, pnl_usd=pnl, status="CLOSED",
+                            is_live=True, opened_at=closed - timedelta(hours=3), closed_at=closed))
+        db.add(Position(id="open", source_trader_wallet=WALLET, us_market_id="aec-nba-x-y-2026-11-24", outcome="Yes",
+                        side="BUY", quantity_held=5, entry_price=0.5, entry_cost_usd=2.5, pnl_usd=0, status="OPEN",
+                        is_live=True, opened_at=NOW))
+        db.commit()
+        stats = sport_stats(db)
+        nfl, nba = stats["sports"]["nfl"], stats["sports"]["nba"]
+        self.assertEqual((nfl["bets"], nfl["wins"], nfl["pnl"], nfl["roi_pct"]), (2, 1, -1.0, -16.7))
+        self.assertEqual(nfl["by_type"]["spread"]["pnl"], -3.0)
+        self.assertEqual(nfl["by_type"]["moneyline"]["win_rate_pct"], 100)
+        self.assertEqual(nba["by_price"][0]["label"], "Under 30¢")
+        self.assertEqual(nba["by_price"][0]["pnl"], -2.0)
+        self.assertEqual(nba["open_positions"], 1)
+        self.assertEqual(stats["daily"], [
+            {"date": "2026-11-22", "nba": 0.0, "nfl": -1.0},
+            {"date": "2026-11-23", "nba": 0.5, "nfl": 0.0},
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -660,3 +660,47 @@ export async function refreshTraderReport(): Promise<TraderReportResponse> {
   if (!res.ok) throw new Error("Failed to refresh trader report");
   return res.json();
 }
+
+export type Sport = "nba" | "nfl";
+
+export interface SportTotals {
+  bets: number;
+  wins: number;
+  win_rate_pct: number | null;
+  pnl: number;
+  staked: number;
+  roi_pct: number | null;
+}
+
+export interface SportBlock extends SportTotals {
+  avg_entry_cents: number | null;
+  open_positions: number;
+  open_cost: number;
+  by_type: Record<"moneyline" | "spread", SportTotals>;
+  by_price: (SportTotals & { label: string })[];
+}
+
+export interface SportScore {
+  score: number | null;
+  band: "Great" | "Good" | "Fair" | "Bad" | null;
+  bets: number;
+  avg_clv_cents: number | null;
+  beat_close_pct: number | null;
+  confident: boolean;
+}
+
+export interface SportsReport {
+  sports: Record<Sport, SportBlock>;
+  daily: ({ date: string } & Record<Sport, number>)[];
+  his_score: { wallet: string; nickname: string | null; by_sport: Record<Sport, SportScore> | null }[];
+  your_score: Record<Sport, SportScore> | null;
+  delay: Record<Sport, SlippageReport> | null;
+  scores_updated_at: string | null;
+  refreshing: boolean;
+}
+
+export async function getSportsReport(): Promise<SportsReport> {
+  const res = await fetch(`${API_BASE}/api/report/sports`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to load the sports report");
+  return res.json();
+}
