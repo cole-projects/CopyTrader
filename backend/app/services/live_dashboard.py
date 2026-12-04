@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
@@ -342,50 +343,133 @@ def _roi_interval(closed: list[ResearchPosition]) -> tuple[float | None, float |
     return round(100 * (mean - half), 1), round(100 * (mean + half), 1)
 
 
+def _first_lots(lots: list[ResearchPosition]) -> list[ResearchPosition]:
+    """One lot per trader, market and side. Before 2026-12-04 a burst of fills could open dozens of
+    duplicate lots on one game; those rows are kept as evidence but counted once."""
+    seen, out = set(), []
+    for lot in sorted(lots, key=lambda r: (r.opened_at or datetime.min, r.id)):
+        key = (lot.condition_id, (lot.outcome or "").casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(lot)
+    return out
+
+
+def _game_key(slug: str | None, fallback: str) -> str:
+    parts = (slug or "").split("-")
+    return "-".join(parts[:6]) if len(parts) >= 6 else fallback
+
+
+def _edge(lots: list[ResearchPosition], slugs: dict[str, str]) -> dict:
+    """Average cents per share between the closing line and the price we would have paid.
+
+    The 90% range resamples whole games, because lines on the same game win or lose together.
+    """
+    by_game: dict[str, list[tuple[float, float]]] = {}
+    for lot in lots:
+        if lot.close_price is None or lot.entry_price is None or not lot.shares:
+            continue
+        before = 100 * (lot.close_price - lot.entry_price)
+        after = before - 100 * (lot.entry_fee or 0) / lot.shares
+        by_game.setdefault(_game_key(slugs.get(lot.id), lot.condition_id or lot.id), []).append((before, after))
+    values = [v for game in by_game.values() for v in game]
+    if not values:
+        return {"bets": 0, "games": 0, "before_fee_cents": None, "after_fee_cents": None,
+                "low_cents": None, "high_cents": None}
+    games = list(by_game.values())
+    low = high = None
+    if len(games) >= 5:
+        rng = random.Random(0)
+        means = []
+        for _ in range(1000):
+            sample = [v for _ in games for v in games[rng.randrange(len(games))]]
+            means.append(sum(a for _, a in sample) / len(sample))
+        means.sort()
+        low, high = round(means[50], 2), round(means[949], 2)
+    return {
+        "bets": len(values),
+        "games": len(games),
+        "before_fee_cents": round(sum(b for b, _ in values) / len(values), 2),
+        "after_fee_cents": round(sum(a for _, a in values) / len(values), 2),
+        "low_cents": low,
+        "high_cents": high,
+    }
+
+
+def _trader_block(db: Session, trader: ResearchTrader) -> dict:
+    signals = db.query(ResearchSignal).filter_by(wallet=trader.wallet).all()
+    all_lots = db.query(ResearchPosition).filter_by(wallet=trader.wallet).all()
+    lots = _first_lots(all_lots)
+    closed = [r for r in lots if r.status == "CLOSED"]
+    open_lots = [r for r in lots if r.status == "OPEN"]
+    entries = [
+        r for r in signals
+        if r.side == "BUY" and r.decision != "IGNORED_REPEAT" and r.reason_code != "UNSUPPORTED_MARKET_TYPE"
+    ]
+    skips = Counter(r.reason_code for r in entries if r.decision in ("SKIPPED", "WAITING"))
+    slips = [100 * (r.entry_price - r.source_price) for r in lots if r.entry_price is not None and r.source_price]
+    slugs = {f"rp|{r.id}": r.slug for r in signals}
+    recent = datetime.utcnow() - timedelta(days=7)
+    delays = [
+        (r.detected_at - r.source_timestamp).total_seconds() for r in signals
+        if r.detected_at and r.source_timestamp and r.detected_at >= recent
+    ]
+    follow = [r for r in closed if r.pnl_follow_sells_usd is not None]
+    lo, hi = _roi_interval(closed)
+
+    def block(rows):
+        return _totals([{"pnl": r.pnl_usd or 0, "cost": r.stake_usd or 0,
+                         "fees": (r.entry_fee or 0) + (r.exit_fee or 0)} for r in rows])
+
+    return {
+        "name": trader.nickname or _short(trader.wallet),
+        "wallet": _short(trader.wallet),
+        "benchmark": bool(trader.is_benchmark),
+        "active": bool(trader.active),
+        "started_at": trader.started_at.isoformat() if trader.started_at else None,
+        "days": round((datetime.utcnow() - trader.started_at).total_seconds() / 86400, 1) if trader.started_at else 0,
+        "signals": len(signals),
+        "new_entries": len(entries),
+        "paper_fills": len(lots),
+        "duplicate_lots_ignored": len(all_lots) - len(lots),
+        "copy_rate_pct": round(100 * len(lots) / len(entries)) if entries else None,
+        "skip_reasons": [{"reason": k, "count": v} for k, v in skips.most_common()],
+        "closed": block(closed),
+        "by_sport": {s: block([r for r in closed if r.sport == s]) for s in ("nba", "nfl")},
+        "by_type": {t: block([r for r in closed if r.market_type == t]) for t in ("moneyline", "spread")},
+        "exits": dict(Counter(r.exit_kind for r in closed)),
+        # Held lots where he sold first, plus older lots that were closed on his sell (before 2026-12-04).
+        "sold_first": sum(1 for r in lots if r.source_sold_at is not None
+                          or (r.exit_kind or "").startswith("SOURCE_SELL")),
+        "follow_sells": {
+            "bets": len(follow),
+            "pnl": round(sum(r.pnl_follow_sells_usd for r in follow), 2),
+            "hold_pnl": round(sum(r.pnl_usd or 0 for r in follow), 2),
+        },
+        "edge": _edge(lots, slugs),
+        "detection_seconds": {"median": round(_pct(delays, 0.5), 1) if delays else None, "count": len(delays)},
+        "open": len(open_lots),
+        "open_exposure": round(sum(r.stake_usd or 0 for r in open_lots), 2),
+        "max_drawdown": _drawdown(closed),
+        "slippage_cents": {"median": round(_pct(slips, 0.5), 2) if slips else None,
+                           "mean": round(sum(slips) / len(slips), 2) if slips else None},
+        "roi_90_low": lo,
+        "roi_90_high": hi,
+        "enough_data": len(closed) >= 100,
+    }
+
+
 def trader_comparison(db: Session) -> dict:
+    """Active paper traders side by side, plus archived traders whose rows are kept."""
     if not _has_table(db, "research_traders"):
-        return {"ready": False, "traders": []}
-    out = []
+        return {"ready": False, "traders": [], "archived": []}
+    active, archived = [], []
     for trader in db.query(ResearchTrader).all():
-        signals = db.query(ResearchSignal).filter_by(wallet=trader.wallet).all()
-        lots = db.query(ResearchPosition).filter_by(wallet=trader.wallet).all()
-        closed = [r for r in lots if r.status == "CLOSED"]
-        open_lots = [r for r in lots if r.status == "OPEN"]
-        entries = [
-            r for r in signals
-            if r.side == "BUY" and r.decision != "IGNORED_REPEAT" and r.reason_code != "UNSUPPORTED_MARKET_TYPE"
-        ]
-        skips = Counter(r.reason_code for r in entries if r.decision in ("SKIPPED", "WAITING"))
-        slips = [100 * (r.entry_price - r.source_price) for r in lots if r.entry_price is not None and r.source_price]
-        lo, hi = _roi_interval(closed)
-
-        def block(rows):
-            return _totals([{"pnl": r.pnl_usd or 0, "cost": r.stake_usd or 0,
-                             "fees": (r.entry_fee or 0) + (r.exit_fee or 0)} for r in rows])
-
-        out.append({
-            "name": trader.nickname or _short(trader.wallet),
-            "wallet": _short(trader.wallet),
-            "benchmark": bool(trader.is_benchmark),
-            "started_at": trader.started_at.isoformat() if trader.started_at else None,
-            "days": round((datetime.utcnow() - trader.started_at).total_seconds() / 86400, 1) if trader.started_at else 0,
-            "signals": len(signals),
-            "new_entries": len(entries),
-            "paper_fills": len(lots),
-            "copy_rate_pct": round(100 * len(lots) / len(entries)) if entries else None,
-            "skip_reasons": [{"reason": k, "count": v} for k, v in skips.most_common()],
-            "closed": block(closed),
-            "by_sport": {s: block([r for r in closed if r.sport == s]) for s in ("nba", "nfl")},
-            "by_type": {t: block([r for r in closed if r.market_type == t]) for t in ("moneyline", "spread")},
-            "exits": dict(Counter(r.exit_kind for r in closed)),
-            "open": len(open_lots),
-            "open_exposure": round(sum(r.stake_usd or 0 for r in open_lots), 2),
-            "max_drawdown": _drawdown(closed),
-            "slippage_cents": {"median": round(_pct(slips, 0.5), 2) if slips else None,
-                               "mean": round(sum(slips) / len(slips), 2) if slips else None},
-            "roi_90_low": lo,
-            "roi_90_high": hi,
-            "enough_data": len(closed) >= 100,
-        })
-    out.sort(key=lambda t: (not t["benchmark"], -(t["closed"]["roi_pct"] or -999)))
-    return {"ready": True, "label": "PAPER — simulated copies, no real money", "traders": out}
+        if trader.active:
+            active.append(_trader_block(db, trader))
+        elif db.query(ResearchPosition).filter_by(wallet=trader.wallet).first() is not None:
+            archived.append(_trader_block(db, trader))
+    active.sort(key=lambda t: -(t["closed"]["roi_pct"] if t["closed"]["roi_pct"] is not None else -999))
+    return {"ready": True, "label": "PAPER — simulated copies, no real money", "traders": active,
+            "archived": archived}

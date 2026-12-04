@@ -16,6 +16,7 @@ from app.database import Base
 from app.models.order import Fill, Position
 from app.models.paper_trading import PaperAccount, PaperPosition
 from app.models.settings import StrategySettings
+from app.models.trader import TrackedTrader
 import main as worker_main
 from executor import LiveExecutor
 
@@ -34,6 +35,7 @@ class SourceExitTests(unittest.TestCase):
                 StrategySettings.__table__,
                 PaperAccount.__table__,
                 PaperPosition.__table__,
+                TrackedTrader.__table__,
             ],
         )
         self.db = sessionmaker(bind=engine)()
@@ -101,6 +103,24 @@ class SourceExitTests(unittest.TestCase):
             worker_main.handle_source_exit(self.db, self.event, "0xabc", "m1", LIVE_ON)
         closer.assert_called_once()
         self.assertEqual(closer.call_args[0][1], [p])
+
+    def test_trader_set_to_hold_is_not_sold_on_his_exit(self):
+        p = self.add(live=True)
+        self.db.add(TrackedTrader(wallet_address="0xabc", is_active=True, copy_sells=False))
+        self.db.commit()
+        with mock.patch.object(worker_main, "close_positions", return_value=[]) as closer:
+            worker_main.handle_source_exit(self.db, self.event, "0xabc", "m1", LIVE_ON)
+        closer.assert_not_called()
+        self.assertEqual(p.status, "OPEN")
+
+    def test_trader_default_still_copies_sells(self):
+        p = self.add(live=True)
+        self.db.add(TrackedTrader(wallet_address="0xabc", is_active=True))
+        self.db.commit()
+        self.assertTrue(self.db.query(TrackedTrader).one().copy_sells)
+        with mock.patch.object(worker_main, "close_positions", return_value=[]) as closer:
+            worker_main.handle_source_exit(self.db, self.event, "0xabc", "m1", LIVE_ON)
+        closer.assert_called_once()
 
     def test_live_executor_refuses_sell_orders(self):
         with mock.patch("executor.read_execution_mode", return_value=LIVE_ON):

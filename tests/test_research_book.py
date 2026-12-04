@@ -4,6 +4,7 @@ import ast
 import calendar
 import sys
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -102,13 +103,35 @@ class ResearchBookTests(unittest.TestCase):
         self.db.commit()
         self.assertEqual(self.handle(row()).reason_code, "EXPOSURE_LIMIT")
 
-    def test_source_sell_exits_at_the_us_bid(self):
+    def test_source_sell_is_recorded_and_the_lot_is_held(self):
         self.handle(row())
-        self.handle(row(side="SELL", price=0.60, tx="0x9"))
+        sell = self.handle(row(side="SELL", price=0.60, tx="0x9"))
         lot = self.db.query(ResearchPosition).one()
-        self.assertEqual((lot.status, lot.exit_kind), ("CLOSED", "SOURCE_SELL"))
-        self.assertAlmostEqual(lot.exit_price, 0.49)
-        self.assertAlmostEqual(lot.pnl_usd, round(5.88 * 0.49 - us_fee(0.49, 5.88) - lot.stake_usd, 4))
+        self.assertEqual((sell.decision, sell.reason_code), ("EXIT_RECORDED", "HOLD_TO_SETTLEMENT"))
+        self.assertEqual(lot.status, "OPEN")
+        self.assertAlmostEqual(lot.source_sell_price, 0.60)
+        self.assertAlmostEqual(lot.follow_exit_price, 0.49)
+        self.assertAlmostEqual(lot.pnl_follow_sells_usd, round(5.88 * 0.49 - us_fee(0.49, 5.88) - lot.stake_usd, 4))
+        again = self.handle(row(side="SELL", price=0.62, tx="0x10"))
+        self.assertEqual(again.reason_code, "SOURCE_EXIT_ALREADY_RECORDED")
+        self.assertAlmostEqual(lot.source_sell_price, 0.60)
+        # Still held, so a rebuy is a repeat, not a second lot.
+        self.assertEqual(self.handle(row(tx="0x11")).reason_code, "POSITION_ALREADY_OPEN")
+        self.assertEqual(self.db.query(ResearchPosition).count(), 1)
+
+    def test_settlement_keeps_follow_result_and_fills_it_when_he_held(self):
+        self.handle(row(tx="0x1"))
+        self.handle(row(side="SELL", price=0.60, tx="0x2"))
+        lot = self.db.query(ResearchPosition).one()
+        follow = lot.pnl_follow_sells_usd
+        lot.game_start = datetime.utcnow() - timedelta(hours=5)
+        self.db.commit()
+        self.book.http = Http({"closed": True, "tokens": [{"outcome": "Lakers", "winner": False},
+                                                          {"outcome": "Suns", "winner": True}]})
+        self.book._settle(self.db, self.stats)
+        self.assertEqual((lot.status, lot.exit_kind), ("CLOSED", "SETTLED"))
+        self.assertAlmostEqual(lot.pnl_usd, round(-lot.stake_usd, 4))
+        self.assertEqual(lot.pnl_follow_sells_usd, follow)
 
     def test_settlement_pays_one_or_zero(self):
         self.handle(row())
@@ -120,6 +143,112 @@ class ResearchBookTests(unittest.TestCase):
         self.book._settle(self.db, self.stats)
         self.assertEqual(lot.exit_kind, "SETTLED")
         self.assertAlmostEqual(lot.pnl_usd, round(5.88 - lot.stake_usd, 4))
+        self.assertEqual(lot.pnl_follow_sells_usd, lot.pnl_usd)  # he never sold: same result
+
+    def test_fee_is_the_published_api_rate(self):
+        self.assertEqual(research_book.US_FEE_COEF, 0.0695)
+        self.assertAlmostEqual(us_fee(0.4375, 6.52), 0.11, places=2)  # our real fill on 2026-11-26
+
+    def test_burst_of_fills_opens_one_lot_without_autoflush(self):
+        """Production sessions do not autoflush; a 50-fill burst used to open 50 lots."""
+        db = sessionmaker(bind=self.db.get_bind(), autoflush=False)()
+        trader = db.get(ResearchTrader, W)
+        for i in range(50):
+            r = row(tx=f"0xb{i}")
+            sid = research_book._signal_id(W, r)
+            if db.get(ResearchSignal, sid) is None:
+                self.book._handle(db, trader, r, sid, LIMITS, self.stats)
+        db.commit()
+        self.assertEqual(db.query(ResearchPosition).count(), 1)
+        self.assertEqual(db.query(ResearchSignal).filter_by(reason_code="POSITION_ALREADY_OPEN").count(), 49)
+
+    def test_identical_fills_in_one_batch_do_not_break_the_poll(self):
+        """Seen live on 2026-12-04: one transaction held several identical fills, the batch hit a
+        duplicate key and the poll failed on every tick."""
+        db = sessionmaker(bind=self.db.get_bind(), autoflush=False)()
+        trader = db.get(ResearchTrader, W)
+        same = row(tx="0xdup")
+        for _ in range(3):
+            sid = research_book._signal_id(W, same)
+            if db.get(ResearchSignal, sid) is None:
+                self.book._handle(db, trader, dict(same), sid, LIMITS, self.stats)
+        db.commit()
+        self.assertEqual(db.query(ResearchSignal).count(), 1)
+
+    def test_fills_at_different_prices_in_one_transaction_are_separate_signals(self):
+        a, b = row(tx="0xsplit", price=0.50), row(tx="0xsplit", price=0.51)
+        self.assertNotEqual(research_book._signal_id(W, a), research_book._signal_id(W, b))
+
+    def test_cap_sees_lots_added_in_the_same_batch(self):
+        db = sessionmaker(bind=self.db.get_bind(), autoflush=False)()
+        trader = db.get(ResearchTrader, W)
+        limits = {**LIMITS, "cap": 7.0}
+        for i in range(5):
+            r = {**row(tx=f"0xc{i}"), "condition_id": f"0xm{i}"}
+            self.book._handle(db, trader, r, research_book._signal_id(W, r), limits, self.stats)
+        db.commit()
+        self.assertEqual(db.query(ResearchPosition).count(), 2)
+        self.assertEqual(db.query(ResearchSignal).filter_by(reason_code="EXPOSURE_LIMIT").count(), 3)
+
+    def test_stream_and_poll_rows_share_one_signal_id(self):
+        from app.services.trade_stream import to_row
+
+        poll = {"type": "TRADE", "transaction_hash": "0xt", "condition_id": "0xc", "outcome": "Lakers",
+                "side": "BUY", "price": 0.5, "size": 40.0, "timestamp": 1796376523, "slug": "nba-a-b-2026-11-30"}
+        stream = to_row({"proxyWallet": "0xABC", "transactionHash": "0xt", "conditionId": "0xc",
+                         "outcome": "Lakers", "side": "BUY", "price": 0.5000000001, "size": 40,
+                         "timestamp": 1796376524, "slug": "nba-a-b-2026-11-30"})
+        self.assertEqual(research_book._signal_id(W, poll), research_book._signal_id(W, stream))
+
+    def test_stream_rows_are_handled_once_then_the_poll_copy_is_skipped(self):
+        from app.services.trade_stream import to_row
+
+        r = row(tx="0xs")
+        payload = {"proxyWallet": W, "transactionHash": r["transaction_hash"], "conditionId": r["condition_id"],
+                   "outcome": r["outcome"], "side": "BUY", "price": r["price"], "size": r["size"],
+                   "timestamp": r["timestamp"] + 1, "slug": r["slug"]}
+        stream_row = to_row(payload)
+        with unittest.mock.patch.object(research_book, "_limits", return_value=LIMITS):
+            stats = self.book.handle_rows([stream_row], db=self.db)
+            self.book.handle_rows([stream_row], db=self.db)
+        self.assertEqual((stats["signals"], stats["filled"]), (1, 1))
+        self.assertEqual(self.db.query(ResearchSignal).count(), 1)
+        signal = self.db.query(ResearchSignal).one()
+        self.assertEqual(signal.detected_at, stream_row["detected_at"])
+        # The poller's copy of the same trade maps to the same id, so _poll would skip it.
+        self.assertIsNotNone(self.db.get(ResearchSignal, research_book._signal_id(W, r)))
+
+    def test_stream_rows_for_other_wallets_or_sports_are_ignored(self):
+        from app.services.trade_stream import to_row
+
+        base = {"transactionHash": "0xq", "conditionId": "0xc", "outcome": "Lakers", "side": "BUY",
+                "price": 0.5, "size": 10, "timestamp": int(datetime.utcnow().timestamp())}
+        rows = [to_row({**base, "proxyWallet": "0xsomeoneelse", "slug": "nba-a-b-2026-11-30"}),
+                to_row({**base, "proxyWallet": W, "slug": "epl-a-b-2026-11-30"})]
+        with unittest.mock.patch.object(research_book, "_limits", return_value=LIMITS):
+            stats = self.book.handle_rows(rows, db=self.db)
+        self.assertEqual(stats["signals"], 0)
+
+    def test_close_price_is_filled_once_the_game_starts(self):
+        self.handle(row())
+        lot = self.db.query(ResearchPosition).one()
+        lot.game_start = datetime.utcnow() - timedelta(minutes=30)
+        self.db.commit()
+        with unittest.mock.patch("app.services.trader_report.fetch_close", return_value=("tok", lot.game_start, 0.56)):
+            self.book._fill_closes(self.db)
+        self.assertAlmostEqual(lot.close_price, 0.56)
+
+    def test_seed_adds_listed_traders_and_switches_off_the_rest(self):
+        self.db.add(ResearchTrader(wallet="0xf0318c32136c2db7fec88b84869aee6a1106c80c", nickname="BreakTheBank",
+                                   active=True, is_benchmark=True))
+        self.db.commit()
+        research_book.seed_traders(self.db)
+        active = {t.nickname for t in self.db.query(ResearchTrader).filter_by(active=True)}
+        self.assertEqual(active, {"Siddhartha1", "ropetard", "NBAEZWIN", "betabot"})
+        btb = self.db.get(ResearchTrader, "0xf0318c32136c2db7fec88b84869aee6a1106c80c")
+        self.assertFalse(btb.active)
+        self.assertFalse(self.db.get(ResearchTrader, W).active)  # unlisted: off, not deleted
+        self.assertEqual(self.db.query(ResearchTrader).count(), 6)
 
     def test_never_touches_live_positions_or_order_code(self):
         self.handle(row())

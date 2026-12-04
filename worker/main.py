@@ -1,3 +1,4 @@
+import os
 import sys
 import time
 import logging
@@ -17,6 +18,7 @@ from app.services.fees import net_exit_value
 from app.services.paper_copy import copy_new_paper_trades
 from app.services.price_window import signal_age_seconds
 from app.services.wallet_activity import normalize_wallet
+from app.services.trade_stream import TradeStream
 from app.services.adaptive import sync_tracked_wallets
 from app.services.position_closer import close_positions
 from app.services.position_marks import sync_exchange_holdings
@@ -165,6 +167,10 @@ def handle_source_exit(db, event, wallet, us_market_id, execution_mode, outcome=
     if strategy is not None and strategy.copy_source_exits is False:
         logger.info(f"{label} → SOURCE_EXIT_COPY_OFF")
         return
+    trader = db.query(TrackedTrader).filter_by(wallet_address=wallet).first()
+    if trader is not None and trader.copy_sells is False:
+        logger.info(f"{label} → SOURCE_EXIT_TRADER_HOLDS (held to settlement)")
+        return
 
     if not execution_mode.allows_live_orders:
         paper_held = (
@@ -237,6 +243,239 @@ def handle_source_exit(db, event, wallet, us_market_id, execution_mode, outcome=
             logger.warning(f"  ⚠ Source exited → {result['market']} still open: {result.get('error')}")
 
 
+def process_events(db, events, test_wallet, matcher, risk_engine, live_executor, paper_executor,
+                   execution_mode, strategy) -> None:
+    """Match, check and copy (or skip and log) each new trade by one source wallet."""
+    for event in events:
+        intl_market_id = event.get("international_market_id")
+        outcome = event.get("outcome")
+        source_price = event.get("price")
+        source_timestamp = event.get("source_timestamp")
+
+        verified = matcher.verify_and_map(
+            intl_market_id,
+            intl_title=event.get("title") or "",
+            intl_outcome=outcome,
+            intl_slug=event.get("slug"),
+        )
+
+        if not verified:
+            logger.info(
+                f"  ✗ {event['side']} {event['quantity']} @ "
+                f"${source_price} ({outcome}) "
+                f"→ NO_MARKET_MATCH"
+            )
+            sport, kind, _ = classify(event.get("slug"))
+            if sport == "other":
+                reason = "NOT_NBA_NFL"
+            elif kind not in ("moneyline", "spread"):
+                reason = "UNSUPPORTED_MARKET_TYPE"
+            else:
+                reason = "NO_MARKET_MATCH"
+            log_decision(event, test_wallet, "SKIPPED", reason)
+            continue
+
+        if verified.outcome:
+            logger.info(f"  {outcome} on this game is {verified.outcome} on {verified.us_market_id}")
+            outcome = verified.outcome
+        outcome_key = normalize_outcome(outcome)
+        if outcome_key is None:
+            logger.info(
+                f"  ✗ {event['side']} {event['quantity']} @ "
+                f"${source_price} ({outcome}) "
+                f"→ OUTCOME_NOT_SUPPORTED"
+            )
+            log_decision(event, test_wallet, "SKIPPED", "OUTCOME_NOT_SUPPORTED",
+                         us_market_id=verified.us_market_id)
+            continue
+
+        if (event.get("side") or "").upper() == "SELL":
+            log_decision(event, test_wallet, "SOURCE_EXIT", None, us_market_id=verified.us_market_id)
+            handle_source_exit(
+                db,
+                event,
+                test_wallet,
+                verified.us_market_id,
+                execution_mode,
+                event.get("outcome") or outcome,
+            )
+            continue
+
+        quote = executable_outcome_price(
+            outcome_key,
+            event["side"],
+            verified.best_bid,
+            verified.best_ask,
+        )
+        if execution_mode.allows_live_orders and quote is None:
+            logger.info(
+                f"  ✗ {event['side']} {event['quantity']} @ "
+                f"${source_price} ({outcome}) "
+                f"→ INSUFFICIENT_LIQUIDITY"
+            )
+            log_decision(event, test_wallet, "SKIPPED", "INSUFFICIENT_LIQUIDITY",
+                         us_market_id=verified.us_market_id)
+            continue
+
+        risk_eval = risk_engine.evaluate(
+            source_trader_wallet=test_wallet,
+            international_market_id=intl_market_id,
+            outcome=outcome,
+            source_price=source_price,
+            source_timestamp=source_timestamp,
+            us_market_id=verified.us_market_id,
+            current_us_price=quote if quote is not None else source_price,
+            us_market_min_qty=verified.minimum_qty,
+            us_market_price_tick=verified.tick_size,
+            side=event["side"],
+            for_live=True,
+        )
+
+        if not risk_eval.eligible:
+            wait_on_price = (
+                execution_mode.allows_live_orders
+                and (event.get("side") or "").upper() == "BUY"
+                and risk_eval.reason_code == "PRICE_TOLERANCE"
+                and strategy is not None
+                and bool(strategy.price_recovery_monitoring_enabled)
+            )
+            if wait_on_price:
+                _PRICE_WAITS[_price_wait_key(test_wallet, intl_market_id or "", outcome or "")] = {
+                    "event": event,
+                    "wallet": test_wallet,
+                    "outcome": outcome,
+                }
+                logger.info(
+                    f"  … {event['side']} {event['quantity']} @ "
+                    f"${source_price} ({outcome}) "
+                    f"→ WAITING_FOR_PRICE"
+                )
+            else:
+                logger.info(
+                    f"  ✗ {event['side']} {event['quantity']} @ "
+                    f"${source_price} ({outcome}) "
+                    f"→ {risk_eval.reason_code}"
+                )
+            log_decision(
+                event,
+                test_wallet,
+                "WAITING" if wait_on_price else "SKIPPED",
+                risk_eval.reason_code,
+                details=(risk_eval.details or {}).get("message") or risk_eval.details,
+                us_market_id=verified.us_market_id,
+                us_quote=quote,
+            )
+            continue
+
+        if execution_mode.allows_live_orders:
+            execution = live_executor.execute_signal(
+                source_trader_wallet=test_wallet,
+                international_market_id=intl_market_id,
+                outcome=outcome,
+                us_market_id=verified.us_market_id,
+                side=event["side"],
+                source_price=source_price,
+                source_timestamp=source_timestamp,
+                detected_at=event.get("detected_at"),
+                transaction_hash=event.get("transaction_hash"),
+                source_event_id=(
+                    f"{event.get('transaction_hash')}_{test_wallet}"
+                    if event.get("transaction_hash")
+                    else None
+                ),
+                tick_size=verified.tick_size,
+                minimum_qty=verified.minimum_qty,
+                current_us_price=quote,
+            )
+            label = "LIVE"
+            log_decision(
+                event,
+                test_wallet,
+                "EXECUTED" if execution else "FAILED",
+                None if execution else (live_executor.last_skip or "NOT_FILLED"),
+                us_market_id=verified.us_market_id,
+                us_quote=quote,
+                stake=(risk_eval.details or {}).get("fixed_stake"),
+                execution=execution,
+            )
+        else:
+            execution = paper_executor.execute_signal(
+                source_trader_wallet=test_wallet,
+                international_market_id=intl_market_id,
+                outcome=event.get("outcome") or outcome,
+                us_market_id=event.get("title") or verified.us_market_id,
+                side=event["side"],
+                source_price=source_price,
+                current_us_price=quote if quote is not None else source_price,
+                source_timestamp=source_timestamp,
+            )
+            label = "PAPER"
+
+        if execution:
+            logger.info(
+                f"  ✓ {event['side']} {event['quantity']} @ "
+                f"${source_price} ({outcome}) "
+                f"→ {verified.us_market_id} [{label}]"
+            )
+            logger.info(
+                f"    Position {execution['position_id'][:8]}... | "
+                f"Entry: ${execution['entry_price']:.4f} | "
+                f"Cost: ${execution['entry_cost_usd']:.2f}"
+            )
+        else:
+            logger.warning(
+                f"  ⚠ {event['side']} {event['quantity']} @ "
+                f"${source_price} ({outcome}) "
+                f"→ {verified.us_market_id} [{label} NOT FILLED]"
+            )
+
+
+def _live_wallets(session_factory=SessionLocal) -> list[str]:
+    db = session_factory()
+    try:
+        return [t.wallet_address for t in db.query(TrackedTrader).filter_by(is_active=True).all()]
+    finally:
+        db.close()
+
+
+def _stream_enabled() -> bool:
+    return os.getenv("TRADE_STREAM_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _wait_for_stream(db, stream, deadline, monitor, matcher, risk_engine, live_executor, paper_executor) -> None:
+    """Sleep until the next poll, but act at once on trades the real-time stream delivers.
+
+    Each batch rechecks the pause switch and the live gate first, so a pause takes effect immediately.
+    Stream trades are stored with the poller's ids, so the poller's later copy of a trade is ignored.
+    """
+    if stream is None:
+        time.sleep(max(0.0, deadline - time.time()))
+        return
+    while time.time() < deadline:
+        rows = stream.wait(deadline - time.time())
+        if not rows:
+            continue
+        db.expire_all()
+        strategy = db.query(StrategySettings).filter_by(id="singleton").first()
+        execution_mode = read_execution_mode()
+        if strategy is None or bool(strategy.automation_paused) or not execution_mode.allows_live_orders:
+            continue  # paused: drop; the poller remains the record of what he did
+        by_wallet: dict[str, list[dict]] = {}
+        for row in rows:
+            by_wallet.setdefault(row["proxy_wallet"], []).append(row)
+        for wallet in _live_wallets():
+            events = monitor.ingest_stream_rows(by_wallet.get(wallet.lower(), []), wallet)
+            if not events:
+                continue
+            logger.info(f"Stream: {len(events)} trade(s) from {wallet}; running risk checks...")
+            try:
+                process_events(db, events, wallet, matcher, risk_engine, live_executor, paper_executor,
+                               execution_mode, strategy)
+            except Exception:
+                db.rollback()
+                logger.warning("Stream trade handling failed", exc_info=True)
+
+
 def main():
     logger.info("CopyTrader Worker starting")
     startup_mode = read_execution_mode()
@@ -258,6 +497,7 @@ def main():
         sync_markets_every = 300  # Sync market catalog every 5 minutes
 
         monitoring_paused_logged = False
+        stream = None  # started the first time live copying runs; never while paused
         last_mode = (startup_mode.paper_mode, startup_mode.live_trading)
 
         while True:
@@ -299,6 +539,8 @@ def main():
                 if not monitoring_paused_logged:
                     logger.info("Monitoring paused. New trades will not be polled.")
                     monitoring_paused_logged = True
+                if stream is not None:
+                    stream.drain()
                 time.sleep(poll_interval)
                 continue
             monitoring_paused_logged = False
@@ -319,6 +561,8 @@ def main():
             # Live uses live stake/exposure. Paper uses paper stake/exposure.
             wallets = []
             if run_live:
+                if stream is None and _stream_enabled():
+                    stream = TradeStream(_live_wallets, name="live-trade-stream").start()
                 _retry_live_price_waits(db, matcher, risk_engine, live_executor, execution_mode)
                 wallets = [
                     trader.wallet_address
@@ -338,6 +582,8 @@ def main():
             if run_live and not wallets:
                 logger.info("No live copy wallet set. Add one on Settings.")
             if not run_live:
+                if stream is not None:
+                    stream.drain()
                 time.sleep(poll_interval)
                 continue
 
@@ -351,190 +597,11 @@ def main():
                     continue
                 logger.info(f"Detected {len(events)} trade(s) from {test_wallet}; running risk checks...")
 
-                for event in events:
-                    intl_market_id = event.get("international_market_id")
-                    outcome = event.get("outcome")
-                    source_price = event.get("price")
-                    source_timestamp = event.get("source_timestamp")
+                process_events(db, events, test_wallet, matcher, risk_engine, live_executor, paper_executor,
+                               execution_mode, strategy)
 
-                    verified = matcher.verify_and_map(
-                        intl_market_id,
-                        intl_title=event.get("title") or "",
-                        intl_outcome=outcome,
-                        intl_slug=event.get("slug"),
-                    )
-
-                    if not verified:
-                        logger.info(
-                            f"  ✗ {event['side']} {event['quantity']} @ "
-                            f"${source_price} ({outcome}) "
-                            f"→ NO_MARKET_MATCH"
-                        )
-                        sport, kind, _ = classify(event.get("slug"))
-                        if sport == "other":
-                            reason = "NOT_NBA_NFL"
-                        elif kind not in ("moneyline", "spread"):
-                            reason = "UNSUPPORTED_MARKET_TYPE"
-                        else:
-                            reason = "NO_MARKET_MATCH"
-                        log_decision(event, test_wallet, "SKIPPED", reason)
-                        continue
-
-                    if verified.outcome:
-                        logger.info(f"  {outcome} on this game is {verified.outcome} on {verified.us_market_id}")
-                        outcome = verified.outcome
-                    outcome_key = normalize_outcome(outcome)
-                    if outcome_key is None:
-                        logger.info(
-                            f"  ✗ {event['side']} {event['quantity']} @ "
-                            f"${source_price} ({outcome}) "
-                            f"→ OUTCOME_NOT_SUPPORTED"
-                        )
-                        log_decision(event, test_wallet, "SKIPPED", "OUTCOME_NOT_SUPPORTED",
-                                     us_market_id=verified.us_market_id)
-                        continue
-
-                    if (event.get("side") or "").upper() == "SELL":
-                        log_decision(event, test_wallet, "SOURCE_EXIT", None, us_market_id=verified.us_market_id)
-                        handle_source_exit(
-                            db,
-                            event,
-                            test_wallet,
-                            verified.us_market_id,
-                            execution_mode,
-                            event.get("outcome") or outcome,
-                        )
-                        continue
-
-                    quote = executable_outcome_price(
-                        outcome_key,
-                        event["side"],
-                        verified.best_bid,
-                        verified.best_ask,
-                    )
-                    if execution_mode.allows_live_orders and quote is None:
-                        logger.info(
-                            f"  ✗ {event['side']} {event['quantity']} @ "
-                            f"${source_price} ({outcome}) "
-                            f"→ INSUFFICIENT_LIQUIDITY"
-                        )
-                        log_decision(event, test_wallet, "SKIPPED", "INSUFFICIENT_LIQUIDITY",
-                                     us_market_id=verified.us_market_id)
-                        continue
-
-                    risk_eval = risk_engine.evaluate(
-                        source_trader_wallet=test_wallet,
-                        international_market_id=intl_market_id,
-                        outcome=outcome,
-                        source_price=source_price,
-                        source_timestamp=source_timestamp,
-                        us_market_id=verified.us_market_id,
-                        current_us_price=quote if quote is not None else source_price,
-                        us_market_min_qty=verified.minimum_qty,
-                        us_market_price_tick=verified.tick_size,
-                        side=event["side"],
-                        for_live=True,
-                    )
-
-                    if not risk_eval.eligible:
-                        wait_on_price = (
-                            execution_mode.allows_live_orders
-                            and (event.get("side") or "").upper() == "BUY"
-                            and risk_eval.reason_code == "PRICE_TOLERANCE"
-                            and strategy is not None
-                            and bool(strategy.price_recovery_monitoring_enabled)
-                        )
-                        if wait_on_price:
-                            _PRICE_WAITS[_price_wait_key(test_wallet, intl_market_id or "", outcome or "")] = {
-                                "event": event,
-                                "wallet": test_wallet,
-                                "outcome": outcome,
-                            }
-                            logger.info(
-                                f"  … {event['side']} {event['quantity']} @ "
-                                f"${source_price} ({outcome}) "
-                                f"→ WAITING_FOR_PRICE"
-                            )
-                        else:
-                            logger.info(
-                                f"  ✗ {event['side']} {event['quantity']} @ "
-                                f"${source_price} ({outcome}) "
-                                f"→ {risk_eval.reason_code}"
-                            )
-                        log_decision(
-                            event,
-                            test_wallet,
-                            "WAITING" if wait_on_price else "SKIPPED",
-                            risk_eval.reason_code,
-                            details=(risk_eval.details or {}).get("message") or risk_eval.details,
-                            us_market_id=verified.us_market_id,
-                            us_quote=quote,
-                        )
-                        continue
-
-                    if execution_mode.allows_live_orders:
-                        execution = live_executor.execute_signal(
-                            source_trader_wallet=test_wallet,
-                            international_market_id=intl_market_id,
-                            outcome=outcome,
-                            us_market_id=verified.us_market_id,
-                            side=event["side"],
-                            source_price=source_price,
-                            source_timestamp=source_timestamp,
-                            detected_at=event.get("detected_at"),
-                            transaction_hash=event.get("transaction_hash"),
-                            source_event_id=(
-                                f"{event.get('transaction_hash')}_{test_wallet}"
-                                if event.get("transaction_hash")
-                                else None
-                            ),
-                            tick_size=verified.tick_size,
-                            minimum_qty=verified.minimum_qty,
-                            current_us_price=quote,
-                        )
-                        label = "LIVE"
-                        log_decision(
-                            event,
-                            test_wallet,
-                            "EXECUTED" if execution else "FAILED",
-                            None if execution else (live_executor.last_skip or "NOT_FILLED"),
-                            us_market_id=verified.us_market_id,
-                            us_quote=quote,
-                            stake=(risk_eval.details or {}).get("fixed_stake"),
-                            execution=execution,
-                        )
-                    else:
-                        execution = paper_executor.execute_signal(
-                            source_trader_wallet=test_wallet,
-                            international_market_id=intl_market_id,
-                            outcome=event.get("outcome") or outcome,
-                            us_market_id=event.get("title") or verified.us_market_id,
-                            side=event["side"],
-                            source_price=source_price,
-                            current_us_price=quote if quote is not None else source_price,
-                            source_timestamp=source_timestamp,
-                        )
-                        label = "PAPER"
-
-                    if execution:
-                        logger.info(
-                            f"  ✓ {event['side']} {event['quantity']} @ "
-                            f"${source_price} ({outcome}) "
-                            f"→ {verified.us_market_id} [{label}]"
-                        )
-                        logger.info(
-                            f"    Position {execution['position_id'][:8]}... | "
-                            f"Entry: ${execution['entry_price']:.4f} | "
-                            f"Cost: ${execution['entry_cost_usd']:.2f}"
-                        )
-                    else:
-                        logger.warning(
-                            f"  ⚠ {event['side']} {event['quantity']} @ "
-                            f"${source_price} ({outcome}) "
-                            f"→ {verified.us_market_id} [{label} NOT FILLED]"
-                        )
-
-            time.sleep(poll_interval)
+            _wait_for_stream(db, stream, time.time() + poll_interval, monitor, matcher, risk_engine,
+                             live_executor, paper_executor)
 
     except KeyboardInterrupt:
         logger.info("Worker shutting down")

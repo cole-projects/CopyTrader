@@ -95,6 +95,20 @@ class MonitorWindowTests(unittest.TestCase):
         stale = self.run_poll([{"data": [trade(self.t0 + 1000 - monitor_module.LOOKBACK_SECONDS - 5, "0xstale")]}])
         self.assertEqual(stale, [])
 
+    def test_stream_trade_then_poll_copy_is_acted_on_once(self):
+        from app.services.trade_stream import to_row
+
+        self.start()
+        stream_row = to_row({"proxyWallet": WALLET, "transactionHash": "0xnew", "conditionId": "0xc",
+                             "outcome": "Lakers", "side": "BUY", "price": 0.5, "size": 10,
+                             "timestamp": self.t0 + 11, "slug": "nba-a-b"})
+        events = self.monitor.ingest_stream_rows([stream_row], WALLET)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["detected_at"], stream_row["detected_at"])
+        self.assertEqual(self.monitor.ingest_stream_rows([stream_row], WALLET), [])
+        # The poller sees the same trade a few seconds later (timestamp off by one): ignored.
+        self.assertEqual(self.run_poll([{"data": [trade(self.t0 + 10, "0xnew")]}]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

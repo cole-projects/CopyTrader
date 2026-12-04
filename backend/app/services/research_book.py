@@ -13,7 +13,10 @@ Rules mirror the live copier as closely as public data allows:
     until the signal is too old, like live's price recovery
   - $3 stake, a separate $70 exposure cap per trader
   - US taker fee on buys and on sells; none at settlement
-  - exits when the source sells (at the US bid), otherwise at settlement (0 or 1)
+  - every lot is held to settlement (0 or 1). When the source sells first, the US bid at that moment
+    is recorded as a second result ("follow his sells"), so one lot answers both questions
+  - close_price = the international price at game start, so each lot also measures edge (CLV)
+  - trades arrive from Polymarket's real-time stream (~1-3 s) with the data-API poll as the fallback
 """
 
 from __future__ import annotations
@@ -37,18 +40,23 @@ logger = logging.getLogger(__name__)
 
 DATA_API = "https://data-api.polymarket.com"
 CLOB_API = "https://clob.polymarket.com"
-US_FEE_COEF = 0.0863  # fitted to our own Polymarket US fills: fee ~= 0.0863 * p * (1 - p) * shares
+# Polymarket US API taker fee: 0.0695 * C * p * (1 - p) (docs.polymarket.us/fees). Matches our live fills.
+US_FEE_COEF = 0.0695
 LOOKBACK_SECONDS = 120
 POLL_SECONDS = 10
 SETTLE_CHECK_SECONDS = 600
 
-# The forward test agreed on 2026-11-24. BreakTheBank is the live trader, here as the benchmark.
+# (wallet, nickname, benchmark, active). Chosen 2026-12-04 from a closing-line scan of 1,503 sports
+# wallets. BreakTheBank is archived: no longer tracked, all his rows kept. Wallets not listed here are
+# switched off by seed_traders, never deleted by code.
 DEFAULT_TRADERS = (
-    ("0xf0318c32136c2db7fec88b84869aee6a1106c80c", "BreakTheBank", True),
-    ("0x1aa20e9c2b2a3963dabb3bf8b36b39abbe2030cc", "qinlaoban", False),
-    ("0xa3fec54e1310fb6a05191420c9d44df4087caac5", "tian888", False),
-    ("0xc95ed399d2fbaec9461f2abd70e0d96df1921288", "Siddhartha1", False),
+    ("0xf0318c32136c2db7fec88b84869aee6a1106c80c", "BreakTheBank", True, False),
+    ("0xc95ed399d2fbaec9461f2abd70e0d96df1921288", "Siddhartha1", False, True),
+    ("0x2c866881290c2197960f06448d3a236d9f20d939", "ropetard", False, True),
+    ("0x0cfd50b65f9c71a2173056e5916d8a2dbfed12e6", "NBAEZWIN", False, True),
+    ("0x73e83485b8e20b70c53c27bef8ba4c62575dcd6f", "betabot", False, True),
 )
+CLOSE_LOOKBACK = timedelta(days=3)
 
 
 def us_fee(price: float, shares: float) -> float:
@@ -64,12 +72,35 @@ def _worker_path() -> None:
 
 
 def seed_traders(db: Session) -> None:
+    """Add listed traders, apply their active flag, and switch off any trader no longer listed."""
     now = datetime.utcnow()
-    for wallet, nickname, benchmark in DEFAULT_TRADERS:
-        if db.get(ResearchTrader, wallet) is None:
-            db.add(ResearchTrader(wallet=wallet, nickname=nickname, is_benchmark=benchmark, active=True,
-                                  started_at=now, watermark=None))
+    listed = set()
+    for wallet, nickname, benchmark, active in DEFAULT_TRADERS:
+        listed.add(wallet)
+        trader = db.get(ResearchTrader, wallet)
+        if trader is None:
+            if active:
+                db.add(ResearchTrader(wallet=wallet, nickname=nickname, is_benchmark=benchmark, active=True,
+                                      started_at=now, watermark=None))
+        elif bool(trader.active) != active:
+            trader.active = active
+    for trader in db.query(ResearchTrader).filter_by(active=True).all():
+        if trader.wallet not in listed:
+            trader.active = False
     db.commit()
+
+
+def active_wallets(session_factory) -> list[str]:
+    db = session_factory()
+    try:
+        return [t.wallet for t in db.query(ResearchTrader).filter_by(active=True).all()]
+    finally:
+        db.close()
+
+
+def _is_game_slug(slug: str | None) -> bool:
+    slug = (slug or "").casefold()
+    return slug.startswith("nba-") or slug.startswith("nfl-")
 
 
 def _limits(db: Session) -> dict:
@@ -84,8 +115,21 @@ def _limits(db: Session) -> dict:
 
 
 def _signal_id(wallet: str, row: dict) -> str:
+    """Same id whether the trade came from the stream or the data API.
+
+    The stream's timestamp can differ from the data API's by a second and its size can be an int,
+    so the id uses the transaction, market, outcome, side, and the size and price rounded to 6 places
+    (one transaction can hold several fills of the same size at different prices).
+    """
+    def num(key):
+        try:
+            return f"{round(float(row.get(key) or 0), 6):g}"
+        except (TypeError, ValueError):
+            return str(row.get(key))
+
     return "|".join(str(x) for x in (wallet, row.get("transaction_hash"), row.get("condition_id"),
-                                     row.get("outcome"), row.get("side"), row.get("size"), row.get("timestamp")))
+                                     row.get("outcome"), (row.get("side") or "").upper(), num("size"),
+                                     num("price")))
 
 
 class ResearchBook:
@@ -100,6 +144,32 @@ class ResearchBook:
         self._last_settle_check = 0.0
 
     # ---- one pass -------------------------------------------------------------------------
+    def handle_rows(self, rows: list[dict], db: Session | None = None) -> dict:
+        """Act on trades from the real-time stream right away (same rules and ids as the poll)."""
+        stats = {"signals": 0, "filled": 0, "closed": 0}
+        own = db is None
+        db = db or self.session_factory()
+        try:
+            limits = _limits(db)
+            traders = {t.wallet.lower(): t for t in db.query(ResearchTrader).filter_by(active=True).all()}
+            for row in sorted(rows, key=lambda r: r.get("timestamp") or 0):
+                trader = traders.get(str(row.get("proxy_wallet") or "").lower())
+                if trader is None or trader.watermark is None or not _is_game_slug(row.get("slug")):
+                    continue
+                sid = _signal_id(trader.wallet, row)
+                if db.get(ResearchSignal, sid) is not None:
+                    continue
+                try:
+                    self._handle(db, trader, row, sid, limits, stats)
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    logger.warning("Research stream trade failed for %s", trader.nickname, exc_info=True)
+        finally:
+            if own:
+                db.close()
+        return stats
+
     def tick(self) -> dict:
         db = self.session_factory()
         stats = {"signals": 0, "filled": 0, "closed": 0}
@@ -113,6 +183,7 @@ class ResearchBook:
                     logger.warning("Research poll failed for %s", trader.nickname, exc_info=True)
             self._retry_waiting(db, limits, stats)
             if time.time() - self._last_settle_check > SETTLE_CHECK_SECONDS:
+                self._fill_closes(db)
                 self._settle(db, stats)
                 self._last_settle_check = time.time()
         finally:
@@ -141,8 +212,7 @@ class ResearchBook:
             if row.get("type") != "TRADE":
                 continue
             newest = max(newest, int(row.get("timestamp") or 0))
-            slug = (row.get("slug") or "").casefold()
-            if not (slug.startswith("nba-") or slug.startswith("nfl-")):
+            if not _is_game_slug(row.get("slug")):
                 continue
             sid = _signal_id(trader.wallet, row)
             if db.get(ResearchSignal, sid) is not None:
@@ -161,9 +231,11 @@ class ResearchBook:
             sport=sport, market_type=kind, outcome=row.get("outcome"), side=(row.get("side") or "").upper(),
             source_price=float(row.get("price") or 0), source_quantity=float(row.get("size") or 0),
             source_timestamp=datetime.utcfromtimestamp(int(row.get("timestamp") or 0)),
-            detected_at=datetime.utcnow(),
+            detected_at=row.get("detected_at") if isinstance(row.get("detected_at"), datetime) else datetime.utcnow(),
         )
         db.add(signal)
+        # Flush so db.get() finds this id if an identical fill follows in the same batch (no autoflush).
+        db.flush()
         stats["signals"] += 1
         open_lot = (
             db.query(ResearchPosition)
@@ -173,10 +245,11 @@ class ResearchBook:
         if signal.side == "SELL":
             if open_lot is None:
                 signal.decision, signal.reason_code = "IGNORED", "SOURCE_EXIT_NOT_HELD"
+            elif open_lot.source_sold_at is not None:
+                signal.decision, signal.reason_code = "IGNORED", "SOURCE_EXIT_ALREADY_RECORDED"
             else:
-                self._exit_on_source_sell(open_lot, signal)
-                signal.decision = "EXIT"
-                stats["closed"] += 1
+                self._record_source_sell(open_lot, signal)
+                signal.decision, signal.reason_code = "EXIT_RECORDED", "HOLD_TO_SETTLEMENT"
             return
         if open_lot is not None:
             signal.decision, signal.reason_code = "IGNORED_REPEAT", "POSITION_ALREADY_OPEN"
@@ -240,6 +313,9 @@ class ResearchBook:
             source_price=signal.source_price, entry_price=quote, entry_fee=fee, status="OPEN",
             opened_at=datetime.utcnow(), game_start=game_start,
         ))
+        # The session does not autoflush: without this, later trades in the same batch could not see
+        # this lot, and one burst of fills became dozens of lots (51 on one game before 2026-12-04).
+        db.flush()
         signal.decision, signal.reason_code = "PAPER_FILLED", None
         stats["filled"] += 1
 
@@ -270,18 +346,41 @@ class ResearchBook:
         db.commit()
 
     # ---- exits -----------------------------------------------------------------------------
-    def _exit_on_source_sell(self, lot: ResearchPosition, signal: ResearchSignal) -> None:
+    def _record_source_sell(self, lot: ResearchPosition, signal: ResearchSignal) -> None:
+        """He sold first. Keep holding; record what following his sell at the US bid would have paid."""
         try:
             _, _, bid = self._quote(signal, "SELL")
         except Exception:
             bid = None
-        kind = "SOURCE_SELL"
         if bid is None or bid < 0:
-            bid, kind = signal.source_price, "SOURCE_SELL_NO_QUOTE"  # no US book: his price, flagged
+            bid = signal.source_price  # no US book: his price
         fee = us_fee(bid, lot.shares)
-        lot.exit_price, lot.exit_fee, lot.exit_kind = bid, fee, kind
-        lot.pnl_usd = round(lot.shares * bid - fee - lot.stake_usd, 4)
-        lot.status, lot.closed_at = "CLOSED", datetime.utcnow()
+        lot.source_sell_price = signal.source_price
+        lot.source_sold_at = datetime.utcnow()
+        lot.follow_exit_price = bid
+        lot.pnl_follow_sells_usd = round(lot.shares * bid - fee - lot.stake_usd, 4)
+
+    def _fill_closes(self, db: Session) -> None:
+        """Record the price at game start (the closing line) for lots whose game has started."""
+        from app.services.trader_report import fetch_close
+
+        now = datetime.utcnow()
+        lots = (
+            db.query(ResearchPosition)
+            .filter(ResearchPosition.close_price.is_(None), ResearchPosition.game_start.isnot(None),
+                    ResearchPosition.game_start <= now - timedelta(minutes=5),
+                    ResearchPosition.game_start >= now - CLOSE_LOOKBACK)
+            .limit(60)
+            .all()
+        )
+        for lot in lots:
+            try:
+                _, _, close = fetch_close(self.http, lot.condition_id, lot.outcome or "")
+            except Exception:
+                close = None
+            if close is not None:
+                lot.close_price = float(close)
+        db.commit()
 
     def _game_start(self, condition_id: str) -> datetime | None:
         try:
@@ -306,6 +405,8 @@ class ResearchBook:
             won = (winners[0].get("outcome") or "").casefold() == (lot.outcome or "").casefold()
             lot.exit_price, lot.exit_fee, lot.exit_kind = (1.0 if won else 0.0), 0.0, "SETTLED"
             lot.pnl_usd = round(lot.shares * lot.exit_price - lot.stake_usd, 4)
+            if lot.pnl_follow_sells_usd is None:
+                lot.pnl_follow_sells_usd = lot.pnl_usd  # he held too, so both results are the same
             lot.status, lot.closed_at = "CLOSED", now
             stats["closed"] += 1
         db.commit()
@@ -318,6 +419,10 @@ _start_lock = threading.Lock()
 
 def enabled() -> bool:
     return os.getenv("RESEARCH_PAPER_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def stream_enabled() -> bool:
+    return os.getenv("TRADE_STREAM_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
 def start_background(session_factory) -> bool:
@@ -339,12 +444,27 @@ def start_background(session_factory) -> bool:
         except Exception:
             logger.warning("Research paper book could not start", exc_info=True)
             return
+        stream = None
+        if stream_enabled():
+            from app.services.trade_stream import TradeStream
+
+            stream = TradeStream(lambda: active_wallets(session_factory), name="research-trade-stream").start()
         while True:
             try:
                 book.tick()
             except Exception:
                 logger.warning("Research paper tick failed", exc_info=True)
-            time.sleep(POLL_SECONDS)
+            deadline = time.time() + POLL_SECONDS
+            while time.time() < deadline:
+                if stream is None:
+                    time.sleep(max(0.0, deadline - time.time()))
+                    break
+                rows = stream.wait(deadline - time.time())
+                if rows:
+                    try:
+                        book.handle_rows(rows)
+                    except Exception:
+                        logger.warning("Research stream batch failed", exc_info=True)
 
     threading.Thread(target=run, daemon=True, name="research-paper-book").start()
     logger.info("Research paper book started (paper only, separate tables)")

@@ -113,6 +113,36 @@ class DashboardTests(unittest.TestCase):
         self.assertIsNotNone(row["roi_90_low"])
         self.assertFalse(row["enough_data"])
 
+    def test_comparison_counts_duplicate_lots_once_and_measures_edge(self):
+        self.db.add(ResearchTrader(wallet="0xr", nickname="ropetard", is_benchmark=False, started_at=T, active=True))
+        from app.models.audit import ResearchSignal
+        for i in range(6):  # one burst: six lots on the same market and side
+            self.db.add(ResearchPosition(id=f"rp|d{i}", wallet="0xr", condition_id="c-dup", outcome="Lakers",
+                                         sport="nba", market_type="spread", stake_usd=3.0, shares=6.0,
+                                         entry_price=0.50, entry_fee=0.10, source_price=0.5, close_price=0.53,
+                                         pnl_usd=2.9, pnl_follow_sells_usd=0.5, status="CLOSED",
+                                         opened_at=T + timedelta(seconds=i), closed_at=T + timedelta(hours=3)))
+            self.db.add(ResearchSignal(id=f"d{i}", wallet="0xr", slug="nba-a-b-2026-11-20-spread-home-3pt5",
+                                       side="BUY", source_timestamp=T, detected_at=T + timedelta(seconds=2)))
+        self.db.commit()
+        row = ld.trader_comparison(self.db)["traders"][0]
+        self.assertEqual(row["closed"]["bets"], 1)
+        self.assertEqual(row["duplicate_lots_ignored"], 5)
+        self.assertAlmostEqual(row["edge"]["before_fee_cents"], 3.0)
+        self.assertAlmostEqual(row["edge"]["after_fee_cents"], round(3.0 - 100 * 0.10 / 6, 2))
+        self.assertEqual(row["follow_sells"], {"bets": 1, "pnl": 0.5, "hold_pnl": 2.9})
+
+    def test_inactive_traders_are_archived_not_compared(self):
+        self.db.add(ResearchTrader(wallet="0xb", nickname="BreakTheBank", is_benchmark=True, started_at=T, active=False))
+        self.db.add(ResearchTrader(wallet="0xgone", nickname="nobets", started_at=T, active=False))
+        self.db.add(ResearchPosition(id="rp|b1", wallet="0xb", condition_id="c1", outcome="o", stake_usd=3.0,
+                                     pnl_usd=-3.0, status="CLOSED", opened_at=T, closed_at=T))
+        self.db.commit()
+        data = ld.trader_comparison(self.db)
+        self.assertEqual(data["traders"], [])
+        self.assertEqual([t["name"] for t in data["archived"]], ["BreakTheBank"])
+        self.assertEqual(data["archived"][0]["closed"]["pnl"], -3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

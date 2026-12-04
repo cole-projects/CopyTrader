@@ -837,6 +837,19 @@ export interface ComparedTrader {
   roi_90_low: number | null;
   roi_90_high: number | null;
   enough_data: boolean;
+  active?: boolean;
+  duplicate_lots_ignored?: number;
+  sold_first?: number;
+  follow_sells?: { bets: number; pnl: number; hold_pnl: number };
+  edge?: {
+    bets: number;
+    games: number;
+    before_fee_cents: number | null;
+    after_fee_cents: number | null;
+    low_cents: number | null;
+    high_cents: number | null;
+  };
+  detection_seconds?: { median: number | null; count: number };
 }
 
 async function getJson<T>(path: string, what: string): Promise<T> {
@@ -850,7 +863,10 @@ export const getExecutionAnalytics = (days = 14) =>
   getJson<ExecutionAnalytics>(`/api/live/execution?days=${days}`, "execution analytics");
 export const getPerformance = () => getJson<Performance>("/api/live/performance", "performance");
 export const getTraderComparison = () =>
-  getJson<{ ready: boolean; label?: string; traders: ComparedTrader[] }>("/api/live/comparison", "trader comparison");
+  getJson<{ ready: boolean; label?: string; traders: ComparedTrader[]; archived?: ComparedTrader[] }>(
+    "/api/live/comparison",
+    "trader comparison",
+  );
 
 export async function runReconcile(): Promise<{ started: boolean }> {
   const res = await fetch(`${API_BASE}/api/live/reconcile`, { method: "POST" });

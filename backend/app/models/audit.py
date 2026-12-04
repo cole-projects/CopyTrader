@@ -140,5 +140,10 @@ class ResearchPosition(Base):
     opened_at = Column(DateTime)
     closed_at = Column(DateTime, nullable=True)
     game_start = Column(DateTime, nullable=True)
+    close_price = Column(Float, nullable=True)  # international price at game start (the closing line)
+    source_sell_price = Column(Float, nullable=True)  # his price when he sold before settlement
+    source_sold_at = Column(DateTime, nullable=True)
+    follow_exit_price = Column(Float, nullable=True)  # US bid we would have sold at had we followed him
+    pnl_follow_sells_usd = Column(Float, nullable=True)  # result had we followed his sells
 
     __table_args__ = (Index("ix_research_positions_wallet", "wallet", "status"),)

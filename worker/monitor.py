@@ -112,6 +112,25 @@ class SourceTradeMonitor:
             logger.error(f"Unexpected error in monitor_wallet: {e}")
             return []
 
+    def ingest_stream_rows(self, rows: list[dict], wallet_address: str) -> list[dict]:
+        """Trades from the real-time stream, stored with the same id as the poller would use.
+
+        Returns only trades not already stored, so whichever path sees a trade first acts on it and
+        the other ignores it. The watermark is left to the poller.
+        """
+        events = []
+        for row in sorted(rows, key=lambda r: r.get("timestamp") or 0):
+            if row.get("type") != "TRADE" or not row.get("transaction_hash"):
+                continue
+            event = self._parse_trade_activity(row, wallet_address)
+            if event is None:
+                continue
+            if row.get("detected_at"):
+                event["detected_at"] = row["detected_at"]
+            if self._persist_event(event):
+                events.append(event)
+        return events
+
     def _parse_trade_activity(self, activity: dict, wallet_address: str) -> dict | None:
         """Parse raw Polymarket activity into trade event."""
         try:
