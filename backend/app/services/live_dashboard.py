@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import random
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
@@ -17,6 +16,7 @@ from app.models.order import OrderRequest, Position
 from app.models.settings import StrategySettings
 from app.models.trader import TrackedTrader
 from app.services.clear_history import in_scoreboard, scoreboard_start_utc
+from app.services.edge import game_key, summarize_edge
 from app.services.realized_pnl import Reconciliations, lot_result
 from app.services.trader_report import bet_type, sport_of
 
@@ -356,45 +356,18 @@ def _first_lots(lots: list[ResearchPosition]) -> list[ResearchPosition]:
     return out
 
 
-def _game_key(slug: str | None, fallback: str) -> str:
-    parts = (slug or "").split("-")
-    return "-".join(parts[:6]) if len(parts) >= 6 else fallback
-
-
 def _edge(lots: list[ResearchPosition], slugs: dict[str, str]) -> dict:
-    """Average cents per share between the closing line and the price we would have paid.
-
-    The 90% range resamples whole games, because lines on the same game win or lose together.
-    """
-    by_game: dict[str, list[tuple[float, float]]] = {}
-    for lot in lots:
-        if lot.close_price is None or lot.entry_price is None or not lot.shares:
-            continue
-        before = 100 * (lot.close_price - lot.entry_price)
-        after = before - 100 * (lot.entry_fee or 0) / lot.shares
-        by_game.setdefault(_game_key(slugs.get(lot.id), lot.condition_id or lot.id), []).append((before, after))
-    values = [v for game in by_game.values() for v in game]
-    if not values:
-        return {"bets": 0, "games": 0, "before_fee_cents": None, "after_fee_cents": None,
-                "low_cents": None, "high_cents": None}
-    games = list(by_game.values())
-    low = high = None
-    if len(games) >= 5:
-        rng = random.Random(0)
-        means = []
-        for _ in range(1000):
-            sample = [v for _ in games for v in games[rng.randrange(len(games))]]
-            means.append(sum(a for _, a in sample) / len(sample))
-        means.sort()
-        low, high = round(means[50], 2), round(means[949], 2)
-    return {
-        "bets": len(values),
-        "games": len(games),
-        "before_fee_cents": round(sum(b for b, _ in values) / len(values), 2),
-        "after_fee_cents": round(sum(a for _, a in values) / len(values), 2),
-        "low_cents": low,
-        "high_cents": high,
-    }
+    """Average cents per share between the closing line and the price we would have paid, using
+    each paper lot's own recorded fee. Range and verdict maths live in services/edge.py."""
+    return summarize_edge(
+        (
+            game_key(slugs.get(lot.id), lot.condition_id or lot.id),
+            100 * (lot.close_price - lot.entry_price),
+            100 * (lot.close_price - lot.entry_price) - 100 * (lot.entry_fee or 0) / lot.shares,
+        )
+        for lot in lots
+        if lot.close_price is not None and lot.entry_price is not None and lot.shares
+    )
 
 
 def _trader_block(db: Session, trader: ResearchTrader) -> dict:

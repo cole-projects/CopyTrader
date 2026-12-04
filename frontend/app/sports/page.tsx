@@ -2,16 +2,11 @@
 
 import { useEffect, useState } from "react";
 import { getSportsReport, type Sport, type SportScore, type SportTotals, type SportsReport } from "../lib/api";
+import { EdgeInline } from "../components/edge-score";
 import { CumulativePnlChart, SPORT_COLORS, SPORT_LABEL } from "../components/cumulative-pnl-chart";
 import { Card, Empty, Page, money, pnlClass, signedMoney, when } from "../components/ui";
 
 const SPORTS: Sport[] = ["nba", "nfl"];
-const BAND_TEXT: Record<string, string> = {
-  Bad: "text-red-600",
-  Fair: "text-amber-600",
-  Good: "text-green-600",
-  Great: "text-emerald-700",
-};
 
 function pct(value: number | null | undefined) {
   return value == null ? "—" : `${value > 0 ? "+" : ""}${value}%`;
@@ -27,14 +22,7 @@ function SportName({ sport }: { sport: Sport }) {
 }
 
 function Score({ score }: { score: SportScore | undefined | null }) {
-  if (!score || score.score == null) return <span className="text-gray-500">—</span>;
-  return (
-    <span className="tabular-nums">
-      <span className="font-medium text-gray-900">{score.score}</span>{" "}
-      <span className={`font-medium ${BAND_TEXT[score.band ?? ""] ?? "text-gray-500"}`}>{score.band}</span>
-      <span className="text-gray-500"> · {score.bets} bets{score.confident ? "" : ", early"}</span>
-    </span>
-  );
+  return <EdgeInline edge={score} />;
 }
 
 function ResultCells({ row }: { row: SportTotals }) {
@@ -223,8 +211,8 @@ export default function SportsPage() {
       </Card>
 
       <Card
-        title="Scores and delay cost by sport"
-        description="Trader score (300–850): price paid vs the price at tip-off. Delay cost: what your copies lost by paying more than he did."
+        title="Trader score and delay cost by sport"
+        description="Trader score: cents per share gained against the final price before the game, after Polymarket's fee (above 0 beats the fee). Delay cost: what your copies lost by paying more than he did."
       >
         <div className="overflow-x-auto">
           <table className="w-full min-w-[520px] text-left text-sm">
@@ -232,7 +220,7 @@ export default function SportsPage() {
               <tr>
                 <th className="py-2 pr-4 font-medium">Sport</th>
                 <th className="py-2 pr-4 font-medium">His score (14 days)</th>
-                <th className="py-2 pr-4 font-medium">Your score</th>
+                <th className="py-2 pr-4 font-medium">Your live copies</th>
                 <th className="py-2 font-medium">Delay cost</th>
               </tr>
             </thead>

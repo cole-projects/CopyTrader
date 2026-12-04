@@ -33,6 +33,7 @@ from app.models.report import ClosingPrice
 from app.models.signal import CopyOpportunity, SourceTradeEvent
 from app.models.trader import TrackedTrader
 from app.services.clear_history import in_scoreboard
+from app.services.edge import fee_cents, game_key, summarize_edge
 from app.services.realized_pnl import Reconciliations
 from app.services.wallet_activity import DATA_API, _activity_rows, is_copyable_sports_trade, parse_trade_activity
 from app.timefmt import iso_utc
@@ -45,13 +46,8 @@ HIS_DAYS = 14  # how far back his bets are scored
 MAX_ACTIVITY_PAGES = 30  # 500 rows each; he makes ~1,000 sports trades a day
 REFRESH_SECONDS = 30 * 60
 MIN_BETS_FOR_CONFIDENCE = 30
-
-BANDS = (  # (minimum score, label)
-    (750, "Great"),
-    (650, "Good"),
-    (550, "Fair"),
-    (300, "Bad"),
-)
+EDGE_KEYS = ("bets", "games", "before_fee_cents", "after_fee_cents", "fee_cents", "low_cents", "high_cents",
+             "beat_close_pct", "avg_clv_cents", "confident")
 
 
 # ---------------------------------------------------------------- sports
@@ -79,37 +75,26 @@ def by_sport(bets: list[dict], summarize) -> dict:
 
 # ---------------------------------------------------------------- scoring
 
-def clv_score(avg_cents: float | None) -> int | None:
-    if avg_cents is None:
-        return None
-    return int(round(max(300.0, min(850.0, 600.0 + 100.0 * avg_cents))))
-
-
-def score_band(score: int | None) -> str | None:
-    if score is None:
-        return None
-    for floor, label in BANDS:
-        if score >= floor:
-            return label
-    return "Bad"
-
-
 def _sport_clv(bets: list[dict]) -> dict:
     summary = summarize_clv(bets, {})
-    return {k: summary[k] for k in ("score", "band", "bets", "avg_clv_cents", "beat_close_pct", "confident")}
+    return {k: summary[k] for k in EDGE_KEYS}
 
 
 def summarize_clv(bets: list[dict], skipped: dict[str, int]) -> dict:
-    """bets: [{"clv_cents": float, ...}] -> meter numbers."""
+    """bets: [{"clv_cents": float, "entry": price, "market": slug, ...}] -> edge before/after fee.
+
+    The trader score is the average cents per share vs the closing line after the Polymarket US
+    taker fee at the entry price, with a 90% range by game (services/edge.py).
+    """
     values = [b["clv_cents"] for b in bets]
     avg = mean(values) if values else None
-    score = clv_score(avg)
+    edge = summarize_edge(
+        (game_key(b.get("market"), str(i)), b["clv_cents"], b["clv_cents"] - fee_cents(b.get("entry")))
+        for i, b in enumerate(bets)
+    )
     return {
-        "score": score,
-        "band": score_band(score),
-        "bets": len(values),
+        **edge,
         "avg_clv_cents": round(avg, 2) if avg is not None else None,
-        "beat_close_pct": round(100.0 * sum(v > 0 for v in values) / len(values)) if values else None,
         "confident": len(values) >= MIN_BETS_FOR_CONFIDENCE,
         "skipped": skipped,
         "recent": sorted(bets, key=lambda b: b.get("game_start") or "", reverse=True)[:25],

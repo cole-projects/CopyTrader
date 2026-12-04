@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { getTraderComparison, type ComparedTrader } from "../lib/api";
+import { VerdictPill } from "../components/edge-score";
 import { Banner, Card, Empty, Page, money, pnlClass, signedMoney, when } from "../components/ui";
 
 function pct(v: number | null | undefined) {
@@ -43,7 +44,10 @@ function Edge({ t }: { t: ComparedTrader }) {
     <>
       <span className={edgeClass(e.after_fee_cents)}>{cents(e.after_fee_cents)}</span>
       <span className="block whitespace-nowrap text-xs text-gray-500">
-        {e.low_cents == null ? `${e.bets} bets` : `${cents(e.low_cents)} to ${cents(e.high_cents)}`}
+        {e.low_cents == null ? `${e.bets} ${e.bets === 1 ? "bet" : "bets"}` : `${cents(e.low_cents)} to ${cents(e.high_cents)}`}
+      </span>
+      <span className="mt-1 block">
+        <VerdictPill edge={e} small />
       </span>
     </>
   );
@@ -196,7 +200,7 @@ export default function TradersPage() {
                   </div>
                   <div>
                     <dt className="text-gray-500">Edge before / after fee</dt>
-                    <dd className="tabular-nums">{t.edge && t.edge.bets ? `${cents(t.edge.before_fee_cents)} / ${cents(t.edge.after_fee_cents)} · ${t.edge.bets} bets` : "—"}</dd>
+                    <dd className="tabular-nums">{t.edge && t.edge.bets ? `${cents(t.edge.before_fee_cents)} / ${cents(t.edge.after_fee_cents)} · ${t.edge.bets} ${t.edge.bets === 1 ? "bet" : "bets"}` : "—"}</dd>
                   </div>
                   <div>
                     <dt className="text-gray-500">Hold vs follow his sells</dt>

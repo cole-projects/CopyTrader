@@ -2,106 +2,18 @@
 
 import { useEffect, useState } from "react";
 import {
+  getTraderComparison,
   getTraderReport,
   refreshTraderReport,
-  type ClvMeter,
+  type ComparedTrader,
   type TraderReportResponse,
 } from "../lib/api";
+import { EdgeCard, LIVE_TRIAL_BETS } from "./edge-score";
 import { Button, Card, Empty, Stat, money, pnlClass, signedMoney } from "./ui";
-
-/** Score bands, same as backend/app/services/trader_report.py. */
-const MIN = 300;
-const MAX = 850;
-const BANDS = [
-  { from: 300, to: 550, label: "Bad", color: "#ef4444" },
-  { from: 550, to: 650, label: "Fair", color: "#f59e0b" },
-  { from: 650, to: 750, label: "Good", color: "#22c55e" },
-  { from: 750, to: 850, label: "Great", color: "#059669" },
-];
-const BAND_TEXT: Record<string, string> = {
-  Bad: "text-red-600",
-  Fair: "text-amber-600",
-  Good: "text-green-600",
-  Great: "text-emerald-700",
-};
-
-function point(score: number, radius: number) {
-  const angle = Math.PI * (1 - (score - MIN) / (MAX - MIN)); // 300 = left, 850 = right
-  return { x: 100 + radius * Math.cos(angle), y: 100 - radius * Math.sin(angle) };
-}
-
-function arc(from: number, to: number, radius: number) {
-  const a = point(from, radius);
-  const b = point(to, radius);
-  return `M ${a.x} ${a.y} A ${radius} ${radius} 0 0 1 ${b.x} ${b.y}`;
-}
-
-function Gauge({ score }: { score: number | null }) {
-  const needle = score == null ? null : point(Math.min(MAX, Math.max(MIN, score)), 62);
-  return (
-    <svg viewBox="0 0 200 112" className="w-full max-w-[240px]" role="img" aria-label={`Score ${score ?? "not available"}`}>
-      {BANDS.map((band) => (
-        <path key={band.label} d={arc(band.from, band.to, 80)} stroke={band.color} strokeWidth="16" fill="none" />
-      ))}
-      {needle && (
-        <>
-          <line x1="100" y1="100" x2={needle.x} y2={needle.y} stroke="#111827" strokeWidth="4" strokeLinecap="round" />
-          <circle cx="100" cy="100" r="6" fill="#111827" />
-        </>
-      )}
-      <text x="18" y="111" fontSize="9" fill="#6b7280" textAnchor="middle">300</text>
-      <text x="182" y="111" fontSize="9" fill="#6b7280" textAnchor="middle">850</text>
-    </svg>
-  );
-}
 
 function cents(value: number | null | undefined) {
   if (value == null) return "—";
   return `${value > 0 ? "+" : ""}${value.toFixed(2)}¢`;
-}
-
-function Meter({ title, meter }: { title: string; meter: ClvMeter }) {
-  if (meter.error) {
-    return (
-      <div className="rounded-xl border border-gray-200 p-5">
-        <p className="text-sm font-medium text-gray-900">{title}</p>
-        <p className="mt-2 text-sm text-red-600">{meter.error}</p>
-      </div>
-    );
-  }
-  const skippedInGame = meter.skipped?.in_game ?? 0;
-  return (
-    <div className="flex flex-col items-center rounded-xl border border-gray-200 p-5 text-center">
-      <p className="text-sm font-medium text-gray-900">{title}</p>
-      <Gauge score={meter.score} />
-      <p className="text-3xl font-semibold tabular-nums text-gray-900">{meter.score ?? "—"}</p>
-      <p className={`text-sm font-semibold ${meter.band ? BAND_TEXT[meter.band] : "text-gray-500"}`}>
-        {meter.band ?? "Not enough bets yet"}
-        {meter.band && !meter.confident && <span className="font-normal text-gray-500"> · early read</span>}
-      </p>
-      <dl className="mt-4 grid w-full grid-cols-3 gap-2 text-left text-xs">
-        <div>
-          <dt className="text-gray-500">vs close</dt>
-          <dd className="mt-0.5 text-sm font-medium tabular-nums text-gray-900">{cents(meter.avg_clv_cents)}</dd>
-        </div>
-        <div>
-          <dt className="text-gray-500">Beat close</dt>
-          <dd className="mt-0.5 text-sm font-medium tabular-nums text-gray-900">
-            {meter.beat_close_pct == null ? "—" : `${meter.beat_close_pct}%`}
-          </dd>
-        </div>
-        <div>
-          <dt className="text-gray-500">Bets</dt>
-          <dd className="mt-0.5 text-sm font-medium tabular-nums text-gray-900">{meter.bets}</dd>
-        </div>
-      </dl>
-      <p className="mt-3 text-xs text-gray-500">
-        {meter.window_days ? `Last ${meter.window_days} days, ` : "Since Nov 8, "}
-        pre-game NBA/NFL bets only
-        {skippedInGame ? ` (${skippedInGame} in-game left out)` : ""}.
-      </p>
-    </div>
-  );
 }
 
 function shortWallet(wallet: string) {
@@ -114,6 +26,13 @@ export function TraderReportCards() {
   const [showBets, setShowBets] = useState(false);
 
   const [poll, setPoll] = useState(0); // bump to (re)start polling after "Update"
+  const [paper, setPaper] = useState<{ traders: ComparedTrader[]; archived: ComparedTrader[] } | null>(null);
+
+  useEffect(() => {
+    getTraderComparison()
+      .then((r) => setPaper({ traders: r.traders ?? [], archived: r.archived ?? [] }))
+      .catch(() => setPaper({ traders: [], archived: [] }));
+  }, []);
 
   // Load now; while the server is building the report, check back every 5 seconds.
   useEffect(() => {
@@ -153,37 +72,82 @@ export function TraderReportCards() {
     </Button>
   );
 
-  if (!report) {
-    return (
-      <Card title="Trader score" description="Closing line value: did the price beat the price at tip-off?" action={refresh}>
-        <Empty>
-          {failed
-            ? "Could not load the report."
-            : data?.error || "Building the report from his recent bets. This takes about a minute the first time."}
-        </Empty>
-      </Card>
-    );
-  }
+  // The comparison shortens wallets for display, so stopped traders are matched by name.
+  const archivedNames = new Set((paper?.archived ?? []).map((t) => t.name.toLowerCase()));
+  const isPrevious = (t: { nickname: string | null }) => !!t.nickname && archivedNames.has(t.nickname.toLowerCase());
+  const liveTraders = (report?.traders ?? []).filter((t) => !isPrevious(t));
+  const previousLive = (report?.traders ?? []).filter(isPrevious);
+  const byEdge = (a: ComparedTrader, b: ComparedTrader) =>
+    (b.edge?.after_fee_cents ?? -Infinity) - (a.edge?.after_fee_cents ?? -Infinity) || (b.edge?.bets ?? 0) - (a.edge?.bets ?? 0);
+  const paperTraders = [...(paper?.traders ?? [])].sort(byEdge);
+  const previousCount = (paper?.archived.length ?? 0) + previousLive.length;
+
+  const scoreCard = (
+    <Card
+      title="Trader score"
+      description={`Cents per share gained against the final price before the game, after Polymarket's fee. Above 0 means copying beats the fee. A trader is ready for a live trial at ${LIVE_TRIAL_BETS}+ bets with the whole 90% range above 0.`}
+      action={refresh}
+    >
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        {paperTraders.map((t) => (
+          <EdgeCard key={t.wallet} title={t.name} subtitle="Paper bets at Polymarket US prices" edge={t.edge} />
+        ))}
+        {liveTraders.map((t) => (
+          <EdgeCard
+            key={t.wallet}
+            title={t.nickname || shortWallet(t.wallet)}
+            subtitle={`His own bets, last ${t.window_days ?? 14} days`}
+            edge={t}
+            error={t.error}
+          />
+        ))}
+        {report ? (
+          <EdgeCard title="Your live copies" subtitle="Real-money bets since Nov 8" edge={report.us} error={report.us.error} />
+        ) : (
+          <div className="rounded-xl border border-dashed border-gray-200 p-5 text-sm text-gray-500">
+            {failed
+              ? "Could not load your live copies."
+              : data?.error || "Scoring your live copies. This takes about a minute the first time."}
+          </div>
+        )}
+      </div>
+      {previousCount > 0 && (
+        <details className="mt-4 rounded-xl border border-gray-200 p-4">
+          <summary className="cursor-pointer text-sm font-medium text-gray-700">
+            Previous traders ({[...(paper?.archived ?? []).map((t) => t.name), ...previousLive.map((t) => t.nickname || shortWallet(t.wallet))]
+              .filter((n, i, all) => all.indexOf(n) === i)
+              .join(", ")})
+          </summary>
+          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            {(paper?.archived ?? []).map((t) => (
+              <EdgeCard key={`paper-${t.wallet}`} title={t.name} subtitle="Paper bets (stopped)" edge={t.edge} />
+            ))}
+            {previousLive.map((t) => (
+              <EdgeCard
+                key={`own-${t.wallet}`}
+                title={t.nickname || shortWallet(t.wallet)}
+                subtitle={`His own bets, last ${t.window_days ?? 14} days`}
+                edge={t}
+                error={t.error}
+              />
+            ))}
+          </div>
+        </details>
+      )}
+      <p className="mt-4 text-xs text-gray-500">
+        Fee: Polymarket US taker fee, 0.0695 × price × (1 − price) per share (about 1.7¢ at 50¢). Pre-game NBA/NFL bets
+        only. The 90% range resamples whole games.
+        {report ? ` Updated ${new Date(report.generated_at).toLocaleString()}.` : ""}
+      </p>
+    </Card>
+  );
+
+  if (!report) return scoreCard;
 
   const slip = report.slippage;
   return (
     <>
-      <Card
-        title="Trader score"
-        description="Closing line value, scored 300–850 like a credit score. It compares the price paid with the price right at tip-off. Beating the close again and again is skill; win/loss on a few dozen bets is mostly luck."
-        action={refresh}
-      >
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          {report.traders.map((trader) => (
-            <Meter key={trader.wallet} title={`Him · ${trader.nickname || shortWallet(trader.wallet)}`} meter={trader} />
-          ))}
-          <Meter title="Your copies" meter={report.us} />
-        </div>
-        <p className="mt-4 text-xs text-gray-500">
-          Great 750+ (beats the close by 1.5¢+) · Good 650–749 · Fair 550–649 (about even with the close) · Bad under 550.
-          Updated {new Date(report.generated_at).toLocaleString()}.
-        </p>
-      </Card>
+      {scoreCard}
 
       <Card
         title="His P&L vs yours on the same bets"

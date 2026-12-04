@@ -609,12 +609,20 @@ export interface ClvBet {
   game_start: string | null;
 }
 
-export interface ClvMeter {
-  score: number | null;
-  band: "Great" | "Good" | "Fair" | "Bad" | null;
+/** Cents per share vs the closing line, before and after the Polymarket US fee (services/edge.py). */
+export interface EdgeNumbers {
   bets: number;
+  games: number;
+  before_fee_cents: number | null;
+  after_fee_cents: number | null;
+  fee_cents?: number | null;
+  low_cents: number | null;
+  high_cents: number | null;
+  beat_close_pct?: number | null;
+}
+
+export interface ClvMeter extends EdgeNumbers {
   avg_clv_cents: number | null;
-  beat_close_pct: number | null;
   confident: boolean;
   skipped: Record<string, number>;
   recent: ClvBet[];
@@ -699,12 +707,8 @@ export interface SportBlock extends SportTotals {
   by_price: (SportTotals & { label: string })[];
 }
 
-export interface SportScore {
-  score: number | null;
-  band: "Great" | "Good" | "Fair" | "Bad" | null;
-  bets: number;
+export interface SportScore extends EdgeNumbers {
   avg_clv_cents: number | null;
-  beat_close_pct: number | null;
   confident: boolean;
 }
 
@@ -841,14 +845,7 @@ export interface ComparedTrader {
   duplicate_lots_ignored?: number;
   sold_first?: number;
   follow_sells?: { bets: number; pnl: number; hold_pnl: number };
-  edge?: {
-    bets: number;
-    games: number;
-    before_fee_cents: number | null;
-    after_fee_cents: number | null;
-    low_cents: number | null;
-    high_cents: number | null;
-  };
+  edge?: EdgeNumbers;
   detection_seconds?: { median: number | null; count: number };
 }
 

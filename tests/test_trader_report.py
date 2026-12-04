@@ -16,7 +16,7 @@ import app.models  # noqa: F401  (registers every table)
 from app.models.order import Position
 from app.models.report import ClosingPrice
 from app.models.signal import CopyOpportunity, SourceTradeEvent
-from app.services import trader_report as tr
+from app.services import edge, trader_report as tr
 
 WALLET = "0x1234567890abcdef1234567890abcdef12345678"
 NOW = datetime(2026, 11, 24, 12, 0)
@@ -59,18 +59,27 @@ def _buy(price, size, when, slug="nfl-chi-det-2026-11-23", outcome="Bears", cid=
 
 
 class ScoreTests(unittest.TestCase):
-    def test_score_is_credit_score_shaped(self):
-        self.assertEqual(tr.clv_score(0.0), 600)
-        self.assertEqual(tr.clv_score(1.5), 750)
-        self.assertEqual(tr.clv_score(10), 850)  # clamped
-        self.assertEqual(tr.clv_score(-10), 300)
-        self.assertIsNone(tr.clv_score(None))
+    def test_score_is_cents_after_the_fee(self):
+        # 55c close vs 50c entry = +5c; fee at 50c = 0.0695 * 0.5 * 0.5 = 1.7375c.
+        s = tr.summarize_clv([{"clv_cents": 5.0, "entry": 0.50, "market": "nba-lal-bos-2026-12-03"}], {})
+        self.assertEqual(s["before_fee_cents"], 5.0)
+        self.assertEqual(s["after_fee_cents"], 3.26)
+        self.assertEqual(s["fee_cents"], 1.74)
+        self.assertIsNone(s["low_cents"])  # range needs 5+ games
 
-    def test_bands(self):
-        self.assertEqual(tr.score_band(780), "Great")
-        self.assertEqual(tr.score_band(700), "Good")
-        self.assertEqual(tr.score_band(600), "Fair")
-        self.assertEqual(tr.score_band(500), "Bad")
+    def test_range_groups_bets_by_game(self):
+        bets = [{"clv_cents": c, "entry": 0.5, "market": f"nba-a-b-2026-12-0{d}"}
+                for d, c in enumerate([3.0, 4.0, 5.0, 2.0, 6.0], start=1)]
+        s = tr.summarize_clv(bets, {})
+        self.assertEqual(s["games"], 5)
+        self.assertLess(s["low_cents"], s["after_fee_cents"])
+        self.assertGreater(s["high_cents"], s["after_fee_cents"])
+        self.assertGreater(s["low_cents"], 0)
+
+    def test_us_moneyline_and_spread_on_one_game_share_a_key(self):
+        self.assertEqual(edge.game_key("aec-nba-lal-bos-2026-12-03", "x"), edge.game_key("asc-nba-lal-bos-2026-12-03-pos-4pt5", "y"))
+        self.assertEqual(edge.game_key("nba-lal-bos-2026-12-03-spread-home-4pt5", "x"), "nba-lal-bos-2026-12-03")
+        self.assertEqual(edge.game_key("", "fallback"), "fallback")
 
     def test_summary_flags_small_samples(self):
         s = tr.summarize_clv([{"clv_cents": 1.0}, {"clv_cents": -0.5}], {})
@@ -120,7 +129,7 @@ class HisClvTests(unittest.TestCase):
         bet = result["recent"][0]
         self.assertAlmostEqual(bet["entry"], 0.5225, places=4)
         self.assertAlmostEqual(bet["clv_cents"], 2.75, places=2)  # 55c close - 52.25c
-        self.assertEqual(result["band"], "Great")
+        self.assertAlmostEqual(result["after_fee_cents"], 2.75 - 100 * 0.0695 * 0.5225 * 0.4775, places=2)
 
     def test_in_game_only_and_other_sports_are_skipped(self):
         activity = [
@@ -130,7 +139,7 @@ class HisClvTests(unittest.TestCase):
         result = tr.his_clv(_db(), _client([], activity=activity), WALLET, now=NOW)
         self.assertEqual(result["bets"], 0)
         self.assertEqual(result["skipped"]["in_game"], 1)
-        self.assertIsNone(result["score"])
+        self.assertIsNone(result["after_fee_cents"])
 
 
 def _copied(db, our_price, his_price, pnl, opened, cost=3.0, status="CLOSED", market="asc-nfl-chi-det-2026-11-23"):

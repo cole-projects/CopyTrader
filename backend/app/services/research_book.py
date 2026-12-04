@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 DATA_API = "https://data-api.polymarket.com"
 CLOB_API = "https://clob.polymarket.com"
 # Polymarket US API taker fee: 0.0695 * C * p * (1 - p) (docs.polymarket.us/fees). Matches our live fills.
-US_FEE_COEF = 0.0695
+from app.services.edge import US_FEE_COEF  # noqa: E402  (one source for every page)
 LOOKBACK_SECONDS = 120
 POLL_SECONDS = 10
 SETTLE_CHECK_SECONDS = 600
