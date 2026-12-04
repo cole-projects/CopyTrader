@@ -191,6 +191,8 @@ export interface TrackedTrader {
   wallet: string;
   nickname: string | null;
   is_active: boolean;
+  /** Off = hold this wallet's copies to the end of the game when he sells. */
+  copy_sells?: boolean;
   last_seen: string | null;
   nba_win_rate?: number | null;
   nfl_win_rate?: number | null;
@@ -201,6 +203,18 @@ export async function getTrackedTraders(): Promise<TrackedTrader[]> {
   if (!res.ok) throw new Error("Failed to load tracked traders");
   const data = await res.json();
   return data.traders || [];
+}
+
+export async function setTraderCopySells(walletAddress: string, enabled: boolean): Promise<string> {
+  const res = await fetch(
+    `${API_BASE}/api/source/traders/${encodeURIComponent(walletAddress)}/copy-sells?enabled=${enabled}`,
+    { method: "POST" }
+  );
+  const data = await res.json();
+  if (!res.ok || data.status === "error") {
+    throw new Error(data.message || "Failed to save");
+  }
+  return data.message || "Saved";
 }
 
 export async function removeTrackedTrader(walletAddress: string): Promise<string> {

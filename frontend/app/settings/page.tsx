@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import {
   addTrackedTrader,
   removeTrackedTrader,
+  setTraderCopySells,
   getStrategySettings,
   getTrackedTraders,
   getPaperBalance,
@@ -107,6 +108,7 @@ export default function SettingsPage() {
   const [savingPaperWallet, setSavingPaperWallet] = useState(false);
   const [removingPaperWallet, setRemovingPaperWallet] = useState(false);
   const [removingTrader, setRemovingTrader] = useState<string | null>(null);
+  const [savingSells, setSavingSells] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"live" | "paper" | "backtest">("live");
 
   const switchTab = (tab: "live" | "paper" | "backtest") => {
@@ -235,6 +237,21 @@ export default function SettingsPage() {
       setError(err instanceof Error ? err.message : "Failed to remove paper wallet");
     } finally {
       setRemovingPaperWallet(false);
+    }
+  };
+
+  const handleCopySells = async (wallet: string, enabled: boolean) => {
+    setSavingSells(wallet);
+    setError(null);
+    setSuccess(null);
+    try {
+      const message = await setTraderCopySells(wallet, enabled);
+      setTraders((list) => list.map((t) => (t.wallet === wallet ? { ...t, copy_sells: enabled } : t)));
+      setSuccess(message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save");
+    } finally {
+      setSavingSells(null);
     }
   };
 
@@ -484,6 +501,22 @@ export default function SettingsPage() {
                             ? `NBA ${nba}% · NFL ${nfl}%`
                             : "NBA and NFL win rates not seeded yet"}
                         </p>
+                        <label className="mt-1.5 flex items-center gap-2 text-xs text-gray-700">
+                          <input
+                            type="checkbox"
+                            checked={trader.copy_sells !== false}
+                            disabled={savingSells === trader.wallet}
+                            onChange={(e) => void handleCopySells(trader.wallet, e.target.checked)}
+                          />
+                          <span>
+                            Copy his sells
+                            <span className="text-gray-500">
+                              {trader.copy_sells !== false
+                                ? " · sells when he sells"
+                                : " · off: holds every copy to the end of the game"}
+                            </span>
+                          </span>
+                        </label>
                       </div>
                       <button
                         type="button"
@@ -654,7 +687,10 @@ export default function SettingsPage() {
                 />
                 <span>
                   <span className="block text-sm font-medium text-gray-900">Copy source exits</span>
-                  <span className="text-sm text-gray-500">Close a copied position when that wallet sells it.</span>
+                  <span className="text-sm text-gray-500">
+                    Close a copied position when that wallet sells it. Master switch: each live wallet above also has its own
+                    &ldquo;Copy his sells&rdquo; setting, and both must be on for his sells to be copied.
+                  </span>
                 </span>
               </label>
               <label className="flex items-start gap-3">

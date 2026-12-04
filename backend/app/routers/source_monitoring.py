@@ -49,7 +49,9 @@ async def add_tracked_trader(
                 "nba_win_rate": rates.get("nba"),
                 "nfl_win_rate": rates.get("nfl"),
             }
+        copy_sells = True
         if existing:
+            copy_sells = existing.copy_sells is not False  # re-adding keeps the wallet's sell setting
             db.query(TraderCursor).filter_by(wallet_address=cleaned).delete()
             db.delete(existing)
             db.flush()
@@ -59,6 +61,7 @@ async def add_tracked_trader(
             nickname=nickname,
             platform="polymarket_international",
             is_active=True,
+            copy_sells=copy_sells,
         )
         db.add(trader)
 
@@ -138,6 +141,7 @@ async def list_tracked_traders(
                 "wallet": t.wallet_address,
                 "nickname": t.nickname,
                 "is_active": t.is_active,
+                "copy_sells": t.copy_sells is not False,
                 "last_seen": iso_utc(t.last_seen_event_time),
                 **{
                     "nba_win_rate": rates.get("nba"),
@@ -147,6 +151,31 @@ async def list_tracked_traders(
             for t in traders
             for rates in [rates_for_wallet(db, t.wallet_address)]
         ],
+    }
+
+
+@router.post("/traders/{wallet_address}/copy-sells")
+async def set_trader_copy_sells(wallet_address: str, enabled: bool, db: Session = Depends(get_db)):
+    """Per-wallet sell handling. Off = hold this wallet's copies to settlement when he sells.
+
+    Copying any sells also needs the global "Copy source exits" switch. Does not place an order.
+    """
+    cleaned = normalize_wallet(wallet_address)
+    trader = db.query(TrackedTrader).filter_by(wallet_address=cleaned).first() if cleaned else None
+    if trader is None:
+        return {"status": "error", "message": "Wallet not found"}
+    try:
+        trader.copy_sells = bool(enabled)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        return {"status": "error", "message": str(e)}
+    logger.info(f"copy_sells={trader.copy_sells} for {cleaned}")
+    return {
+        "status": "ok",
+        "wallet": cleaned,
+        "copy_sells": trader.copy_sells,
+        "message": "His sells will be copied" if trader.copy_sells else "Held to the end of the game when he sells",
     }
 
 
