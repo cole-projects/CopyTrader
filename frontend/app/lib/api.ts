@@ -680,6 +680,8 @@ export interface TraderReport {
   /** Start of the current strategy (scoreboard). */
   since?: string;
   traders: (ClvMeter & { wallet: string; nickname: string | null })[];
+  /** Paper-test traders scored on every bet they placed in the window, at their own prices. */
+  candidates?: (ClvMeter & { wallet: string; nickname: string | null })[];
   us: ClvMeter;
   /** Live copies of each earlier strategy, scored over its own window. */
   previous?: { name: string; start: string; end: string; us: ClvMeter }[];

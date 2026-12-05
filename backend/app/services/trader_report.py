@@ -365,6 +365,27 @@ def _research_name(db: Session, wallet: str) -> str | None:
     return row.nickname if row else None
 
 
+def _candidate_scores(db: Session, client: httpx.Client, now: datetime, live_wallets: set[str]) -> list[dict]:
+    """Every NBA/NFL pre-game bet each paper-test trader made in the window, at his own prices.
+
+    Same score as the live trader's "His own bets" card, so candidates can be compared before they
+    have many paper bets. Live traders are skipped (their own card already covers them).
+    """
+    from app.models.audit import ResearchTrader
+
+    out = []
+    for row in db.query(ResearchTrader).filter(ResearchTrader.active.is_(True)).all():
+        if row.wallet.lower() in live_wallets:
+            continue
+        try:
+            clv = his_clv(db, client, row.wallet, now)
+        except httpx.HTTPError as exc:
+            logger.warning("Trader report: activity fetch failed for %s: %s", row.wallet, exc)
+            clv = {"error": "Could not load this trader's bets right now."}
+        out.append({"wallet": row.wallet, "nickname": row.nickname, **clv})
+    return out
+
+
 def build_report(db: Session) -> dict:
     now = datetime.utcnow()
     with httpx.Client(headers=HTTP) as client:
@@ -377,6 +398,7 @@ def build_report(db: Session) -> dict:
                 clv = {"error": "Could not load this trader's bets right now."}
             nickname = trader.nickname or _research_name(db, trader.wallet_address)
             traders.append({"wallet": trader.wallet_address, "nickname": nickname, **clv})
+        candidates = _candidate_scores(db, client, now, {t["wallet"].lower() for t in traders})
         ours = our_clv(db, client, now)
         previous = []
         for name, start, end in previous_windows():
@@ -387,6 +409,7 @@ def build_report(db: Session) -> dict:
         "generated_at": iso_utc(now),
         "since": iso_utc(scoreboard_start_utc()),
         "traders": traders,
+        "candidates": candidates,
         "us": ours,
         "previous": previous,
         "slippage": slippage_report(db),

@@ -84,9 +84,19 @@ export function TraderReportCards() {
   const isPrevious = (t: { nickname: string | null }) => !!t.nickname && archivedNames.has(t.nickname.toLowerCase());
   const liveTraders = (report?.traders ?? []).filter((t) => !isPrevious(t));
   const previousLive = (report?.traders ?? []).filter(isPrevious);
-  const byEdge = (a: ComparedTrader, b: ComparedTrader) =>
-    (b.edge?.after_fee_cents ?? -Infinity) - (a.edge?.after_fee_cents ?? -Infinity) || (b.edge?.bets ?? 0) - (a.edge?.bets ?? 0);
-  const paperTraders = [...(paper?.traders ?? [])].sort(byEdge);
+  type Scored = { after_fee_cents?: number | null; bets?: number };
+  const byOwnEdge = (a: Scored, b: Scored) =>
+    (b.after_fee_cents ?? -Infinity) - (a.after_fee_cents ?? -Infinity) || (b.bets ?? 0) - (a.bets ?? 0);
+  const candidates = [...(report?.candidates ?? [])].sort(byOwnEdge);
+  // The comparison shortens wallets, so a candidate's paper result is matched by name.
+  const paperFor = (name: string | null) => (paper?.traders ?? []).find((t) => name && t.name.toLowerCase() === name.toLowerCase());
+  const paperLine = (name: string | null) => {
+    const t = paperFor(name);
+    if (!t) return undefined;
+    const e = t.edge;
+    if (!e || !e.bets || e.after_fee_cents == null) return "Paper at Polymarket US prices: no finished bets yet";
+    return `Paper at Polymarket US prices: ${cents(e.after_fee_cents)} after fee · ${e.bets} ${e.bets === 1 ? "bet" : "bets"}`;
+  };
   const previousNames = [
     ...previous.map((p) => p.name),
     ...(paper?.archived ?? []).map((t) => t.name),
@@ -100,10 +110,8 @@ export function TraderReportCards() {
       description={`Cents per share gained against the final price before the game, after Polymarket's fee. Above 0 means copying beats the fee. A trader is ready for a live trial at ${LIVE_TRIAL_BETS}+ bets with the whole 90% range above 0.`}
       action={refresh}
     >
+      <p className="mb-2 text-xs font-medium uppercase tracking-wide text-gray-500">Live</p>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        {paperTraders.map((t) => (
-          <EdgeCard key={t.wallet} title={t.name} subtitle="Paper bets at Polymarket US prices" edge={t.edge} />
-        ))}
         {liveTraders.map((t) => (
           <EdgeCard
             key={t.wallet}
@@ -128,6 +136,25 @@ export function TraderReportCards() {
           </div>
         )}
       </div>
+      {candidates.length > 0 && (
+        <>
+          <p className="mb-2 mt-6 text-xs font-medium uppercase tracking-wide text-gray-500">
+            Candidates · every NBA/NFL bet they place, at their own prices
+          </p>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            {candidates.map((t) => (
+              <EdgeCard
+                key={t.wallet}
+                title={t.nickname || shortWallet(t.wallet)}
+                subtitle={`His own bets, last ${t.window_days ?? 14} days`}
+                edge={t}
+                error={t.error}
+                footnote={paperLine(t.nickname)}
+              />
+            ))}
+          </div>
+        </>
+      )}
       {previousNames.length > 0 && (
         <details className="mt-4 rounded-xl border border-gray-200 p-4">
           <summary className="cursor-pointer text-sm font-medium text-gray-700">

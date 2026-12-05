@@ -263,5 +263,45 @@ class SportStatsTests(unittest.TestCase):
         ])
 
 
+class CandidateScoreTests(unittest.TestCase):
+    def test_candidates_are_scored_on_their_own_bets_and_live_trader_skipped(self):
+        from unittest import mock
+        from app.models.audit import ResearchTrader
+
+        db = _db()
+        live = "0x" + "a" * 40
+        db.add_all([
+            ResearchTrader(wallet=live, nickname="live-guy", active=True),
+            ResearchTrader(wallet="0x" + "b" * 40, nickname="cand", active=True),
+            ResearchTrader(wallet="0x" + "c" * 40, nickname="stopped", active=False),
+        ])
+        db.commit()
+        seen = []
+
+        def fake_his(db_, client, wallet, now):
+            seen.append(wallet)
+            return {"bets": 12, "after_fee_cents": 1.0}
+
+        with mock.patch.object(tr, "his_clv", fake_his):
+            out = tr._candidate_scores(db, None, NOW, {live})
+        self.assertEqual(seen, ["0x" + "b" * 40])
+        self.assertEqual(out, [{"wallet": "0x" + "b" * 40, "nickname": "cand", "bets": 12, "after_fee_cents": 1.0}])
+
+    def test_a_failed_fetch_shows_an_error_card(self):
+        from unittest import mock
+        from app.models.audit import ResearchTrader
+
+        db = _db()
+        db.add(ResearchTrader(wallet="0x" + "b" * 40, nickname="cand", active=True))
+        db.commit()
+
+        def boom(*a, **k):
+            raise httpx.ConnectError("down")
+
+        with mock.patch.object(tr, "his_clv", boom):
+            (card,) = tr._candidate_scores(db, None, NOW, set())
+        self.assertIn("error", card)
+
+
 if __name__ == "__main__":
     unittest.main()
