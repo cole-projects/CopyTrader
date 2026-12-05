@@ -395,7 +395,29 @@ export interface LiveLatencyStats {
   live_full_fill: LiveLatencySummary;
   live_first_fill: LiveLatencySummary;
   avg_source_to_fill_cents: number | null;
+  /** His trade -> your live fill, for the current trader. */
+  copy_times?: CopyTimes;
   message: string;
+}
+
+export interface CopyTimes {
+  his_trade_to_fill: LiveLatencySummary;
+  stages: (LiveLatencySummary & { key: string; label: string })[];
+  recent: {
+    id: string;
+    market: string | null;
+    outcome: string | null;
+    his_trade_at: string | null;
+    seen_ms: number | null;
+    order_ms: number | null;
+    fill_ms: number | null;
+    total_ms: number | null;
+    his_price: number | null;
+    your_price: number | null;
+    cents_worse: number | null;
+  }[];
+  /** Earlier traders' median for comparison (e.g. before the real-time stream). */
+  previous: (LiveLatencySummary & { name: string })[];
 }
 
 export async function getLiveLatencyStats(): Promise<LiveLatencyStats> {

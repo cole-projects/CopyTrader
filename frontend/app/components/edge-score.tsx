@@ -107,6 +107,7 @@ export function EdgeCard({
   edge,
   error,
   footnote,
+  ribbon,
 }: {
   title: string;
   subtitle?: string;
@@ -114,11 +115,21 @@ export function EdgeCard({
   error?: string;
   /** One extra line at the bottom, e.g. the paper result for a candidate. */
   footnote?: string;
+  /** Gold corner ribbon, e.g. "Live" on your real-money card. */
+  ribbon?: string;
 }) {
   const bets = edge?.bets ?? 0;
   return (
-    <div className="flex flex-col rounded-xl border border-gray-200 p-5">
-      <div className="flex items-start justify-between gap-3">
+    <div className={`relative flex flex-col overflow-hidden rounded-xl border p-5 ${ribbon ? "border-amber-300" : "border-gray-200"}`}>
+      {ribbon && (
+        <div
+          aria-label={ribbon}
+          className="pointer-events-none absolute right-[-38px] top-[14px] w-[132px] rotate-45 bg-gradient-to-r from-amber-300 via-yellow-400 to-amber-500 py-1 text-center text-[10px] font-bold uppercase tracking-[0.18em] text-amber-950 shadow-sm"
+        >
+          {ribbon}
+        </div>
+      )}
+      <div className={`flex items-start justify-between gap-3 ${ribbon ? "pr-12" : ""}`}>
         <div className="min-w-0">
           <p className="truncate text-sm font-medium text-gray-900">{title}</p>
           {subtitle && <p className="text-xs text-gray-500">{subtitle}</p>}

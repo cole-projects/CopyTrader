@@ -164,7 +164,7 @@ export default function LivePage() {
 
       <Card
         title="How long a copy takes"
-        description={`${exec.fills} live fills. The ~400 ms figure starts after we see his trade; the ~14 s figure starts when he trades, and is the one that moves your price.`}
+        description={`${exec.fills} live fills. Rows that start at "his trade" include the wait to see it, which is the part that moves your price; the rest start once the bot has seen it. Step-by-step times for each copy are on Latency Lab.`}
       >
         <div className="overflow-x-auto">
           <table className="w-full min-w-[560px] text-left text-sm">

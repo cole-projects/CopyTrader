@@ -124,6 +124,7 @@ export function TraderReportCards() {
         {report ? (
           <EdgeCard
             title="Your live copies"
+            ribbon="Live"
             subtitle={`Real-money bets since ${report.since ? day(report.since) : "the current trader went live"}`}
             edge={report.us}
             error={report.us.error}

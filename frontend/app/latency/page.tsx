@@ -1,76 +1,37 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import {
-  getLiveLatencyStats,
-  getRiskDecisions,
-  getSkippedSignals,
-  type LiveLatencyStats,
-} from "@/lib/api";
-import { Button, Card, Empty, Page, Stat, when } from "../components/ui";
+import { getLiveLatencyStats, type LiveLatencyStats } from "@/lib/api";
+import { Card, Empty, Page, Stat, when } from "../components/ui";
 
-interface SkippedSignalsData {
-  total_skipped: number;
-  by_reason: Record<string, number>;
+/** 1,480 ms -> "1.48 s"; under a second stays in ms. */
+function secs(ms: number | null | undefined) {
+  if (ms == null) return "—";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s`;
 }
 
-interface RiskDecision {
-  id: string;
-  status: string;
-  reason_code: string | null;
-  outcome: string;
-  source_price: number;
-  max_executable_price: number | null;
-  checked_at: string | null;
-  diagnostic_log: string | null;
+function price(p: number | null | undefined) {
+  return p == null ? "—" : `${(p * 100).toFixed(1)}¢`;
 }
 
-function formatMs(value: number | null | undefined) {
-  if (value == null) return "—";
-  return `${Math.round(value)} ms`;
+function gap(c: number | null | undefined) {
+  if (c == null) return "—";
+  return `${c > 0 ? "+" : ""}${c.toFixed(1)}¢`;
 }
-
-function statusLabel(status: string) {
-  if (status === "SKIPPED") return "Skipped";
-  if (status === "FILLED") return "Simulated fill";
-  if (status === "READY_TO_SUBMIT") return "Ready";
-  return status;
-}
-
-const reasonDescriptions: Record<string, string> = {
-  SIGNAL_EXPIRED: "Source trade older than max age",
-  PRICE_TOLERANCE: "US price moved more than the allowed difference",
-  ORDER_MINIMUM_NOT_MET: "Stake too small for the market minimum",
-  EXPOSURE_LIMIT: "Would go over the open exposure cap",
-  POSITION_ALREADY_OPEN: "Already holding this market",
-  NO_MARKET_MATCH: "No matching US market",
-};
 
 export default function LatencyPage() {
   const [stats, setStats] = useState<LiveLatencyStats | null>(null);
-  const [skipped, setSkipped] = useState<SkippedSignalsData | null>(null);
-  const [decisions, setDecisions] = useState<RiskDecision[]>([]);
   const [loading, setLoading] = useState(true);
-  const [filterReason, setFilterReason] = useState<string | null>(null);
 
   useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const [statsData, skippedData, decisionsData] = await Promise.all([
-          getLiveLatencyStats().catch(() => null),
-          getSkippedSignals().catch(() => null),
-          getRiskDecisions().catch(() => null),
-        ]);
-        if (statsData) setStats(statsData);
-        if (skippedData) setSkipped(skippedData);
-        if (decisionsData) setDecisions(decisionsData);
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    fetchData();
-    const interval = setInterval(fetchData, 10000);
+    const load = () =>
+      getLiveLatencyStats()
+        .then(setStats)
+        .catch(() => null)
+        .finally(() => setLoading(false));
+    load();
+    const interval = setInterval(load, 10000);
     return () => clearInterval(interval);
   }, []);
 
@@ -82,102 +43,96 @@ export default function LatencyPage() {
     );
   }
 
-  const fullFill = stats?.live_full_fill;
-  const liveSamples = fullFill?.sample_count ?? 0;
-  const simulatedFills = decisions.filter((d) => d.status === "FILLED").length;
-  const skippedCount = skipped?.total_skipped ?? decisions.filter((d) => d.status === "SKIPPED").length;
-  const filteredDecisions = filterReason
-    ? decisions.filter((d) => d.reason_code === filterReason)
-    : decisions;
+  const ct = stats?.copy_times;
+  const total = ct?.his_trade_to_fill;
+  const fills = total?.sample_count ?? 0;
+  const before = ct?.previous?.find((p) => p.sample_count > 0);
 
   return (
-    <Page title="Latency Lab" subtitle="Live fill times and why copies were skipped">
+    <Page
+      title="Latency Lab"
+      subtitle="How long from the moment the trader you copy places a trade to the moment your live copy fills. Live fills since the current trader went live."
+    >
       <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Stat label="Median fill" value={formatMs(fullFill?.median_ms)} hint="Detection to confirmed fill" />
-        <Stat label="Mean fill" value={formatMs(fullFill?.mean_ms)} />
-        <Stat label="P95 fill" value={formatMs(fullFill?.p95_ms)} />
-        <Stat label="Live fills" value={liveSamples} />
-      </div>
-
-      {liveSamples === 0 && (
-        <Card>
-          <Empty>No live fills yet. These times stay blank until a real order confirms.</Empty>
-        </Card>
-      )}
-
-      <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2">
         <Stat
-          label="Avg source-to-fill gap"
-          value={
-            stats?.avg_source_to_fill_cents == null
-              ? "—"
-              : `${stats.avg_source_to_fill_cents.toFixed(2)}¢`
-          }
-          hint="Live fills only"
+          label="His trade → your fill"
+          value={secs(total?.median_ms)}
+          hint={before ? `Median · before: ${secs(before.median_ms)} (${before.name})` : "Median"}
         />
-        <Stat
-          label="Stored checks"
-          value={decisions.length}
-          hint={`${simulatedFills} simulated, ${skippedCount} skipped`}
-        />
+        <Stat label="Average" value={secs(total?.mean_ms)} />
+        <Stat label="Slowest 5%" value={secs(total?.p95_ms)} hint="95th percentile" />
+        <Stat label="Live fills" value={fills} />
       </div>
-
-      {skipped && skipped.total_skipped > 0 && (
-        <Card title="Skipped copies">
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            {Object.entries(skipped.by_reason).map(([reason, count]) => (
-              <button
-                key={reason}
-                type="button"
-                onClick={() => setFilterReason(filterReason === reason ? null : reason)}
-                className={`rounded-lg border px-4 py-3 text-left ${
-                  filterReason === reason ? "border-gray-900 bg-gray-50" : "border-gray-200 hover:bg-gray-50"
-                }`}
-              >
-                <p className="text-sm font-medium text-gray-900">{reason}</p>
-                <p className="mt-1 text-lg font-semibold">{count}</p>
-                <p className="mt-1 text-xs text-gray-500">{reasonDescriptions[reason] || "Unknown reason"}</p>
-              </button>
-            ))}
-          </div>
-        </Card>
-      )}
 
       <Card
-        title={filterReason ? `Checks: ${filterReason}` : "Stored checks"}
-        description="Paper and skip records. They are not live fill times."
+        title="Where the time goes"
+        description="Each copy in three steps. Polymarket stamps his trade to the whole second, so the first step can read up to 1 s off."
       >
-        {filterReason && (
-          <div className="mb-4">
-            <Button variant="ghost" onClick={() => setFilterReason(null)}>
-              Clear filter
-            </Button>
-          </div>
-        )}
-        {filteredDecisions.length === 0 ? (
-          <Empty>No signals to display.</Empty>
+        {fills === 0 ? (
+          <Empty>No live fills yet. These fill in after his next trade is copied.</Empty>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-gray-100 text-left text-gray-500">
-                  <th className="pb-3 pr-4 font-medium">Status</th>
-                  <th className="pb-3 pr-4 font-medium">Reason</th>
-                  <th className="pb-3 pr-4 font-medium">Outcome</th>
-                  <th className="pb-3 pr-4 text-right font-medium">Source</th>
-                  <th className="pb-3 font-medium">Checked</th>
+                  <th className="pb-3 pr-4 font-medium">Step</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Median</th>
+                  <th className="pb-3 text-right font-medium">Slowest 5%</th>
                 </tr>
               </thead>
               <tbody>
-                {filteredDecisions.map((decision) => (
-                  <tr key={decision.id} className="border-b border-gray-100 last:border-0">
-                    <td className="py-3 pr-4 text-gray-900">{statusLabel(decision.status)}</td>
-                    <td className="py-3 pr-4 text-gray-600">{decision.reason_code || "—"}</td>
-                    <td className="py-3 pr-4 text-gray-900">{decision.outcome}</td>
-                    <td className="py-3 pr-4 text-right tabular-nums">${decision.source_price.toFixed(4)}</td>
-                    <td className="py-3 text-xs text-gray-500">
-                      {when(decision.checked_at)}
+                {(ct?.stages ?? []).map((s) => (
+                  <tr key={s.key} className="border-b border-gray-100 last:border-0">
+                    <td className="py-3 pr-4 text-gray-900">{s.label}</td>
+                    <td className="py-3 pr-4 text-right tabular-nums">{secs(s.median_ms)}</td>
+                    <td className="py-3 text-right tabular-nums">{secs(s.p95_ms)}</td>
+                  </tr>
+                ))}
+                <tr className="font-medium">
+                  <td className="py-3 pr-4 text-gray-900">Total: his trade → your fill</td>
+                  <td className="py-3 pr-4 text-right tabular-nums">{secs(total?.median_ms)}</td>
+                  <td className="py-3 text-right tabular-nums">{secs(total?.p95_ms)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <Card title="Each live copy" description="Newest first. Gap is how much more you paid per share than he did (+ is worse).">
+        {!ct?.recent?.length ? (
+          <Empty>No live copies yet.</Empty>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-gray-100 text-left text-gray-500">
+                  <th className="pb-3 pr-4 font-medium">His trade</th>
+                  <th className="pb-3 pr-4 font-medium">Market</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Seen</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Order</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Fill</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Total</th>
+                  <th className="pb-3 pr-4 text-right font-medium">His price</th>
+                  <th className="pb-3 pr-4 text-right font-medium">Yours</th>
+                  <th className="pb-3 text-right font-medium">Gap</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ct.recent.map((r) => (
+                  <tr key={r.id} className="border-b border-gray-100 last:border-0">
+                    <td className="whitespace-nowrap py-3 pr-4 text-xs text-gray-500">{when(r.his_trade_at)}</td>
+                    <td className="py-3 pr-4 text-gray-900">
+                      {r.market ?? "—"}
+                      {r.outcome ? <span className="text-gray-500"> · {r.outcome}</span> : null}
                     </td>
+                    <td className="py-3 pr-4 text-right tabular-nums">{secs(r.seen_ms)}</td>
+                    <td className="py-3 pr-4 text-right tabular-nums">{secs(r.order_ms)}</td>
+                    <td className="py-3 pr-4 text-right tabular-nums">{secs(r.fill_ms)}</td>
+                    <td className="py-3 pr-4 text-right font-medium tabular-nums">{secs(r.total_ms)}</td>
+                    <td className="py-3 pr-4 text-right tabular-nums">{price(r.his_price)}</td>
+                    <td className="py-3 pr-4 text-right tabular-nums">{price(r.your_price)}</td>
+                    <td className="py-3 text-right tabular-nums">{gap(r.cents_worse)}</td>
                   </tr>
                 ))}
               </tbody>
