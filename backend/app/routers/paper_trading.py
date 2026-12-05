@@ -8,7 +8,7 @@ from app.database import get_db
 from app.models.paper_trading import PaperPosition, PaperOrder, PaperAccount
 from app.models.settings import StrategySettings
 from app.services.adaptive import rates_for_wallet, seed_wallet_rates
-from app.services.clear_history import in_scoreboard
+from app.services.clear_history import in_scoreboard, in_window, previous_windows
 from app.services.close_number import assign_close_number
 from app.services.fees import net_exit_value
 from app.services.paper_backtest import clear_paper_source, run_paper_backtest, set_paper_source
@@ -107,6 +107,35 @@ async def get_paper_portfolio_summary(db: Session = Depends(get_db)):
         "winning_trades": wins["winning_trades"],
         "win_rate_pct": wins["win_rate_pct"],
     }
+
+
+@router.get("/previous")
+async def get_paper_previous(db: Session = Depends(get_db)):
+    """Paper results of each earlier strategy (e.g. BreakTheBank), kept after the scoreboard reset.
+
+    Same figures as the Paper page's Total P&L / Win rate / Trades, for that strategy's window only.
+    Paper funds (the balance) are not split; like Portfolio on Account, they carry on.
+    """
+    rows = db.query(PaperPosition).all()
+    out = []
+    for name, start, end in previous_windows():
+        lots = [r for r in rows if in_window(r.closed_at or r.opened_at, start, end)]
+        closed = [r for r in lots if r.status == "CLOSED"]
+        pnl = [r.unrealized_pnl or 0 for r in closed]
+        wins = closed_win_stats(pnl)
+        out.append({
+            "name": name,
+            "start": iso_utc(start),
+            "end": iso_utc(end),
+            "trades": len(lots),
+            "closed": len(closed),
+            "still_open": len(lots) - len(closed),
+            "winning_trades": wins["winning_trades"],
+            "win_rate_pct": wins["win_rate_pct"],
+            "realized_pnl": round(sum(pnl), 2),
+            "staked": round(sum(r.entry_cost or 0 for r in closed), 2),
+        })
+    return {"status": "ok", "strategies": out}
 
 
 @router.get("/balance")

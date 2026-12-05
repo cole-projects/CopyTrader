@@ -98,7 +98,7 @@ export function CumulativePnlChart({
       </div>
       <div ref={wrap} className="relative" onPointerMove={onMove} onPointerLeave={() => setHover(null)}>
         <svg viewBox={`0 0 ${W} ${H}`} className="w-full touch-none" role="img"
-          aria-label={`Cumulative P&L since Nov 8: NBA ${signedMoney(last.nba)}, NFL ${signedMoney(last.nfl)}`}>
+          aria-label={`Cumulative P&L since the strategy start: NBA ${signedMoney(last.nba)}, NFL ${signedMoney(last.nfl)}`}>
           {ticks.map((t) => (
             <g key={t}>
               <line x1={PAD.left} x2={W - PAD.right} y1={y(t)} y2={y(t)} stroke={t === 0 ? "#9ca3af" : "#eef0f2"} strokeWidth="1" />

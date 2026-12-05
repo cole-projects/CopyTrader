@@ -394,6 +394,9 @@ def copy_new_paper_trades(
             outcome = (event.get("outcome") or "").strip()
             if event.get("side") == "SELL":
                 _cancel_price_wait(db, cid, outcome)
+                if strategy.paper_copy_source_exits is False:
+                    logger.info("Paper: he sold %s; held to settlement (copy sells off)", event.get("title") or cid)
+                    continue
                 closed += _close_paper_lot(db, event, account)
                 continue
             if not is_copyable_sports_trade(event):

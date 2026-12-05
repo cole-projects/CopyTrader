@@ -20,6 +20,23 @@ from app.routers.positions import portfolio_summary
 from app.services.win_rate import closed_win_stats
 
 
+# These tests use November 2026 dates; pin the scoreboard to the BreakTheBank-era start they were
+# written for. The window itself is tested in test_clear_history.py.
+from unittest import mock as _mock  # noqa: E402
+from zoneinfo import ZoneInfo as _ZoneInfo  # noqa: E402
+
+_pin = _mock.patch("app.services.clear_history.SCOREBOARD_START",
+                   datetime(2026, 11, 8, 16, 10, tzinfo=_ZoneInfo("America/New_York")))
+
+
+def setUpModule():
+    _pin.start()
+
+
+def tearDownModule():
+    _pin.stop()
+
+
 class ClosedWinStatsTests(unittest.TestCase):
     def test_empty_is_none(self):
         stats = closed_win_stats([])

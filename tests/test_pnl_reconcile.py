@@ -36,6 +36,23 @@ def settle(slug, qty, cash):
         "afterPosition": {"netPositionDecimal": "0"}}}
 
 
+# These tests use November 2026 dates; pin the scoreboard to the BreakTheBank-era start they were
+# written for. The window itself is tested in test_clear_history.py.
+from unittest import mock as _mock  # noqa: E402
+from zoneinfo import ZoneInfo as _ZoneInfo  # noqa: E402
+
+_pin = _mock.patch("app.services.clear_history.SCOREBOARD_START",
+                   datetime(2026, 11, 8, 16, 10, tzinfo=_ZoneInfo("America/New_York")))
+
+
+def setUpModule():
+    _pin.start()
+
+
+def tearDownModule():
+    _pin.stop()
+
+
 class Client:
     def __init__(self, by_slug):
         self.by_slug = by_slug

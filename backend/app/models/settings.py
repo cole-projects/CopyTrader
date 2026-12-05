@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Column, String, Float, Integer, Boolean, DateTime, Text
+from sqlalchemy import Column, String, Float, Integer, Boolean, DateTime, Text, true as sa_true
 from app.database import Base
 
 
@@ -54,6 +54,8 @@ class StrategySettings(Base):
     price_recovery_monitoring_enabled = Column(Boolean, default=True)
     copy_mode = Column(String(50), default="single_trader")
     copy_source_exits = Column(Boolean, default=True)
+    # Paper book: sell when the paper wallet sells (True) or hold every paper copy to settlement.
+    paper_copy_source_exits = Column(Boolean, default=True, server_default=sa_true(), nullable=False)
     automation_paused = Column(Boolean, default=True)
     paper_automation_paused = Column(Boolean, default=True)
 

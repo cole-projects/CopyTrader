@@ -1,7 +1,7 @@
 """NBA vs NFL: live results split by sport, bet type and price range, plus daily P&L.
 
 Read straight from the live positions table on each request (cheap), scoreboard period only (since the
-Nov 8 strategy start). Realized P&L is Polymarket's figure once the hourly check has confirmed a lot
+current strategy start, clear_history.SCOREBOARD_START). Realized P&L is Polymarket's figure once the hourly check has confirmed a lot
 (realized_pnl.py), the same source as the Account and Performance pages; each total also carries what the
 bot recorded. Scores and delay cost per sport come from the background trader report (trader_report.py).
 """

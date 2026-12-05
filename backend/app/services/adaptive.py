@@ -638,7 +638,9 @@ def _wallets_to_sync(db: Session) -> list[str]:
     from app.models.paper_trading import PaperAccount
     from app.models.trader import TrackedTrader
 
-    wallets = {_norm_wallet(BREAK_THE_BANK)}
+    # Only wallets we copy now (live or paper). BreakTheBank is no longer synced unless he is set again;
+    # his stored fills and rates stay as they are.
+    wallets: set[str] = set()
     for trader in db.query(TrackedTrader).filter_by(is_active=True).all():
         wallets.add(_norm_wallet(trader.wallet_address))
     account = db.query(PaperAccount).filter_by(id="singleton").first()
@@ -647,8 +649,17 @@ def _wallets_to_sync(db: Session) -> list[str]:
     return sorted(wallets)
 
 
+def kelly_in_use(strategy) -> bool:
+    """The adaptive rates only feed Kelly sizing. Fixed-stake books don't need them."""
+    if strategy is None:
+        return False
+    live = (strategy.sizing_mode or "").lower() == "kelly"
+    paper = (strategy.paper_sizing_mode or "").lower() == "kelly" and not bool(strategy.paper_automation_paused)
+    return live or paper
+
+
 def sync_tracked_wallets(db: Session) -> dict:
-    """Heartbeat: seed BTB if needed, then ingest every tracked live and paper wallet."""
+    """Seed BTB if needed, then ingest every tracked live and paper wallet."""
     ensure_seeded(db)
     ingested = 0
     settled = 0

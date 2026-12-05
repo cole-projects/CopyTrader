@@ -168,6 +168,20 @@ class PaperCopyTests(unittest.TestCase):
         self.assertAlmostEqual(account.realized_pnl, expected_pnl)
         self.assertAlmostEqual(account.current_balance, 1000 - (pos.entry_cost or 0) + expected_exit)
 
+    def test_sell_is_held_when_paper_copy_sells_is_off(self):
+        settings = self.db.query(StrategySettings).one()
+        settings.paper_copy_source_exits = False
+        self.db.commit()
+        copy_new_paper_trades(self.db, events=[self.event(side="BUY")], match=self.ok_match(), force=True)
+        result = copy_new_paper_trades(
+            self.db, events=[self.event(side="SELL", price=1.0)], match=self.ok_match(), force=True
+        )
+        self.assertEqual(result["closed"], 0)
+        self.assertEqual(self.db.query(PaperPosition).one().status, "OPEN")
+
+    def test_paper_copy_sells_defaults_on(self):
+        self.assertTrue(self.db.query(StrategySettings).one().paper_copy_source_exits)
+
     def test_waits_for_us_price_to_return_within_tolerance(self):
         settings = self.db.query(StrategySettings).one()
         settings.paper_max_price_difference_cents = 5.0

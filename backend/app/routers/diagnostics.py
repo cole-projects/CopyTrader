@@ -139,6 +139,7 @@ async def get_current_settings(db: Session = Depends(get_db)):
             "paper_automation_paused": bool(strategy.paper_automation_paused),
             "price_recovery_monitoring_enabled": strategy.price_recovery_monitoring_enabled,
             "copy_source_exits": strategy.copy_source_exits,
+            "paper_copy_source_exits": strategy.paper_copy_source_exits is not False,
         },
     }
 

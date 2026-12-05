@@ -58,6 +58,23 @@ def _buy(price, size, when, slug="nfl-chi-det-2026-11-23", outcome="Bears", cid=
             "conditionId": cid, "outcome": outcome, "slug": slug, "title": slug}
 
 
+# These tests use November 2026 dates; pin the scoreboard to the BreakTheBank-era start they were
+# written for. The window itself is tested in test_clear_history.py.
+from unittest import mock as _mock  # noqa: E402
+from zoneinfo import ZoneInfo as _ZoneInfo  # noqa: E402
+
+_pin = _mock.patch("app.services.clear_history.SCOREBOARD_START",
+                   datetime(2026, 11, 8, 16, 10, tzinfo=_ZoneInfo("America/New_York")))
+
+
+def setUpModule():
+    _pin.start()
+
+
+def tearDownModule():
+    _pin.stop()
+
+
 class ScoreTests(unittest.TestCase):
     def test_score_is_cents_after_the_fee(self):
         # 55c close vs 50c entry = +5c; fee at 50c = 0.0695 * 0.5 * 0.5 = 1.7375c.

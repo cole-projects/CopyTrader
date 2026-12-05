@@ -26,13 +26,14 @@ from datetime import datetime, timedelta, timezone
 from statistics import mean
 
 import httpx
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.order import Position
 from app.models.report import ClosingPrice
 from app.models.signal import CopyOpportunity, SourceTradeEvent
 from app.models.trader import TrackedTrader
-from app.services.clear_history import in_scoreboard
+from app.services.clear_history import in_scoreboard, in_window, previous_windows, scoreboard_start_utc
 from app.services.edge import fee_cents, game_key, summarize_edge
 from app.services.realized_pnl import Reconciliations
 from app.services.wallet_activity import DATA_API, _activity_rows, is_copyable_sports_trade, parse_trade_activity
@@ -248,9 +249,13 @@ def his_clv(db: Session, client: httpx.Client, wallet: str, now: datetime | None
 
 # ---------------------------------------------------------------- our copies
 
-def copied_bets(db: Session) -> list[tuple[Position, CopyOpportunity, SourceTradeEvent | None]]:
-    """Live positions (scoreboard period) with the opportunity and his trade they copied."""
-    positions = [p for p in db.query(Position).filter(Position.is_live.is_(True)).all() if in_scoreboard(p.opened_at)]
+def copied_bets(db: Session, window: tuple[datetime, datetime] | None = None
+                ) -> list[tuple[Position, CopyOpportunity, SourceTradeEvent | None]]:
+    """Live positions (current scoreboard period, or `window`) with the opportunity and his trade they copied."""
+    def keep(stamp):
+        return in_window(stamp, *window) if window else in_scoreboard(stamp)
+
+    positions = [p for p in db.query(Position).filter(Position.is_live.is_(True)).all() if keep(p.opened_at)]
     opps = {(o.us_market_id, o.first_fill_at): o for o in db.query(CopyOpportunity).all()}
     out = []
     for position in positions:
@@ -262,11 +267,12 @@ def copied_bets(db: Session) -> list[tuple[Position, CopyOpportunity, SourceTrad
     return out
 
 
-def our_clv(db: Session, client: httpx.Client, now: datetime | None = None) -> dict:
+def our_clv(db: Session, client: httpx.Client, now: datetime | None = None,
+            window: tuple[datetime, datetime] | None = None) -> dict:
     now = now or datetime.utcnow()
     skipped = {"in_game": 0, "not_started": 0, "no_price": 0}
     bets = []
-    for position, opp, event in copied_bets(db):
+    for position, opp, event in copied_bets(db, window):
         cid = (opp.international_market_id or "").strip()
         outcome = ((event.outcome if event else None) or "").strip()  # his outcome name (team)
         if not (cid and outcome and position.entry_price):
@@ -351,6 +357,14 @@ def _slippage_totals(rows: list[dict]) -> dict:
 
 # ---------------------------------------------------------------- snapshot
 
+def _research_name(db: Session, wallet: str) -> str | None:
+    """The paper-test nickname for a live wallet that has none of its own (e.g. ropetard)."""
+    from app.models.audit import ResearchTrader
+
+    row = db.query(ResearchTrader).filter(func.lower(ResearchTrader.wallet) == wallet.lower()).first()
+    return row.nickname if row else None
+
+
 def build_report(db: Session) -> dict:
     now = datetime.utcnow()
     with httpx.Client(headers=HTTP) as client:
@@ -361,12 +375,20 @@ def build_report(db: Session) -> dict:
             except httpx.HTTPError as exc:
                 logger.warning("Trader report: activity fetch failed for %s: %s", trader.wallet_address, exc)
                 clv = {"error": "Could not load this trader's bets right now."}
-            traders.append({"wallet": trader.wallet_address, "nickname": trader.nickname, **clv})
+            nickname = trader.nickname or _research_name(db, trader.wallet_address)
+            traders.append({"wallet": trader.wallet_address, "nickname": nickname, **clv})
         ours = our_clv(db, client, now)
+        previous = []
+        for name, start, end in previous_windows():
+            clv = our_clv(db, client, now, window=(start, end))
+            clv.pop("recent", None)
+            previous.append({"name": name, "start": iso_utc(start), "end": iso_utc(end), "us": clv})
     return {
         "generated_at": iso_utc(now),
+        "since": iso_utc(scoreboard_start_utc()),
         "traders": traders,
         "us": ours,
+        "previous": previous,
         "slippage": slippage_report(db),
     }
 

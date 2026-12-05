@@ -86,7 +86,7 @@ export default function SportsPage() {
 
   if (!data) {
     return (
-      <Page title="NBA vs NFL" subtitle="Live copies since Nov 8, split by sport.">
+      <Page title="NBA vs NFL" subtitle="Live copies since ropetard went live (Dec 4), split by sport.">
         <Empty>{failed ? "Could not load the sports report." : "Loading…"}</Empty>
       </Page>
     );
@@ -94,7 +94,7 @@ export default function SportsPage() {
 
   const him = data.his_score[0]?.by_sport ?? null;
   return (
-    <Page title="NBA vs NFL" subtitle={`Live copies since Nov 8, split by sport. Closed trades only; refreshes every 30 seconds. ${sourceLine(data)}`}>
+    <Page title="NBA vs NFL" subtitle={`Live copies since ropetard went live (Dec 4), split by sport. Closed trades only; refreshes every 30 seconds. ${sourceLine(data)}`}>
       <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2">
         {SPORTS.map((sport) => {
           const s = data.sports[sport];

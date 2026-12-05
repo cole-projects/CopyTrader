@@ -2,13 +2,16 @@
 
 import { useEffect, useState } from "react";
 import {
+  getPreviousStrategies,
   getTraderComparison,
   getTraderReport,
   refreshTraderReport,
   type ComparedTrader,
+  type PreviousStrategy,
   type TraderReportResponse,
 } from "../lib/api";
 import { EdgeCard, LIVE_TRIAL_BETS } from "./edge-score";
+import { PreviousResults, shortDay as day } from "./previous-results";
 import { Button, Card, Empty, Stat, money, pnlClass, signedMoney } from "./ui";
 
 function cents(value: number | null | undefined) {
@@ -27,11 +30,15 @@ export function TraderReportCards() {
 
   const [poll, setPoll] = useState(0); // bump to (re)start polling after "Update"
   const [paper, setPaper] = useState<{ traders: ComparedTrader[]; archived: ComparedTrader[] } | null>(null);
+  const [previous, setPrevious] = useState<PreviousStrategy[]>([]);
 
   useEffect(() => {
     getTraderComparison()
       .then((r) => setPaper({ traders: r.traders ?? [], archived: r.archived ?? [] }))
       .catch(() => setPaper({ traders: [], archived: [] }));
+    getPreviousStrategies()
+      .then(setPrevious)
+      .catch(() => setPrevious([]));
   }, []);
 
   // Load now; while the server is building the report, check back every 5 seconds.
@@ -80,7 +87,12 @@ export function TraderReportCards() {
   const byEdge = (a: ComparedTrader, b: ComparedTrader) =>
     (b.edge?.after_fee_cents ?? -Infinity) - (a.edge?.after_fee_cents ?? -Infinity) || (b.edge?.bets ?? 0) - (a.edge?.bets ?? 0);
   const paperTraders = [...(paper?.traders ?? [])].sort(byEdge);
-  const previousCount = (paper?.archived.length ?? 0) + previousLive.length;
+  const previousNames = [
+    ...previous.map((p) => p.name),
+    ...(paper?.archived ?? []).map((t) => t.name),
+    ...previousLive.map((t) => t.nickname || shortWallet(t.wallet)),
+  ].filter((n, i, all) => all.indexOf(n) === i);
+  const previousEdge = (name: string) => report?.previous?.find((p) => p.name === name)?.us;
 
   const scoreCard = (
     <Card
@@ -102,7 +114,12 @@ export function TraderReportCards() {
           />
         ))}
         {report ? (
-          <EdgeCard title="Your live copies" subtitle="Real-money bets since Nov 8" edge={report.us} error={report.us.error} />
+          <EdgeCard
+            title="Your live copies"
+            subtitle={`Real-money bets since ${report.since ? day(report.since) : "the current trader went live"}`}
+            edge={report.us}
+            error={report.us.error}
+          />
         ) : (
           <div className="rounded-xl border border-dashed border-gray-200 p-5 text-sm text-gray-500">
             {failed
@@ -111,14 +128,27 @@ export function TraderReportCards() {
           </div>
         )}
       </div>
-      {previousCount > 0 && (
+      {previousNames.length > 0 && (
         <details className="mt-4 rounded-xl border border-gray-200 p-4">
           <summary className="cursor-pointer text-sm font-medium text-gray-700">
-            Previous traders ({[...(paper?.archived ?? []).map((t) => t.name), ...previousLive.map((t) => t.nickname || shortWallet(t.wallet))]
-              .filter((n, i, all) => all.indexOf(n) === i)
-              .join(", ")})
+            Previous traders ({previousNames.join(", ")})
           </summary>
           <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            {previous.map((p) => (
+              <PreviousResults key={`live-${p.name}`} s={p} kind="live" />
+            ))}
+            {previous.map((p) => {
+              const edge = previousEdge(p.name);
+              return edge ? (
+                <EdgeCard
+                  key={`edge-${p.name}`}
+                  title={`${p.name} · your live copies`}
+                  subtitle={`Real-money bets, ${day(p.start)} – ${day(p.end)}`}
+                  edge={edge}
+                  error={edge.error}
+                />
+              ) : null;
+            })}
             {(paper?.archived ?? []).map((t) => (
               <EdgeCard key={`paper-${t.wallet}`} title={t.name} subtitle="Paper bets (stopped)" edge={t.edge} />
             ))}

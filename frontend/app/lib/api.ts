@@ -119,6 +119,8 @@ export interface StrategySettings {
   paper_automation_paused?: boolean;
   price_recovery_monitoring_enabled?: boolean;
   copy_source_exits?: boolean;
+  /** Paper book: sell when the paper wallet sells (true) or hold every paper copy to settlement. */
+  paper_copy_source_exits?: boolean;
 }
 
 export interface RiskDecision {
@@ -675,8 +677,12 @@ export interface SlippageReport {
 
 export interface TraderReport {
   generated_at: string;
+  /** Start of the current strategy (scoreboard). */
+  since?: string;
   traders: (ClvMeter & { wallet: string; nickname: string | null })[];
   us: ClvMeter;
+  /** Live copies of each earlier strategy, scored over its own window. */
+  previous?: { name: string; start: string; end: string; us: ClvMeter }[];
   slippage: SlippageReport;
 }
 
@@ -684,6 +690,36 @@ export interface TraderReportResponse {
   report: TraderReport | null;
   refreshing: boolean;
   error: string | null;
+}
+
+/** Live results of an earlier strategy, kept after the scoreboard reset. */
+export interface PreviousStrategy {
+  name: string;
+  start: string;
+  end: string;
+  trades: number;
+  closed: number;
+  still_open: number;
+  winning_trades: number;
+  win_rate_pct: number | null;
+  realized_pnl: number;
+  staked: number;
+  /** Live only; paper P&L already includes the simulated fee. */
+  fees?: number;
+  realized_source?: PnlSource;
+  recorded_realized_pnl?: number;
+}
+
+export async function getPreviousStrategies(): Promise<PreviousStrategy[]> {
+  const res = await fetch(`${API_BASE}/api/positions/summary/previous`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to load previous strategies");
+  return (await res.json()).strategies ?? [];
+}
+
+export async function getPaperPrevious(): Promise<PreviousStrategy[]> {
+  const res = await fetch(`${API_BASE}/api/paper/previous`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to load previous paper results");
+  return (await res.json()).strategies ?? [];
 }
 
 export async function getTraderReport(): Promise<TraderReportResponse> {

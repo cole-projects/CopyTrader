@@ -331,7 +331,8 @@ export default function AccountPage() {
         trades={history.filter((trade) => inScoreboard(trade.opened_at))}
         description="Live copies opened since the strategy start, the same lots as Total P&L. P&L is Polymarket's own figure once the hourly check confirms it; where the bot recorded something different, that is shown underneath. Tap a trade for details."
       />
-      <PnlCalendar trades={history} openPositions={positions} />
+      {/* Starts at the current strategy; earlier trades stay stored (Account: "Previous traders"). */}
+      <PnlCalendar trades={history.filter((trade) => inScoreboard(trade.opened_at))} openPositions={positions} />
       <TraderReportCards />
     </Page>
   );

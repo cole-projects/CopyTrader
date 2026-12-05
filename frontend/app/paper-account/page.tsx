@@ -6,6 +6,7 @@ import {
   getPaperPortfolioSummary,
   getPaperBalance,
   getPaperClosedPositions,
+  getPaperPrevious,
   getStrategySettings,
   setupPaperAccount,
   closePaperPosition,
@@ -19,6 +20,7 @@ import {
   PortfolioSummary,
   ClosedPosition,
   PaperBacktestResult,
+  PreviousStrategy,
   StrategySettings,
 } from "@/lib/api";
 import Link from "next/link";
@@ -26,6 +28,7 @@ import { WalletBar } from "../components/wallet-bar";
 import { ClosedPositionsCard } from "../components/closed-positions";
 import { OpenPositionsCard } from "../components/open-positions";
 import { PnlCalendar } from "../components/pnl-calendar";
+import { PreviousResults } from "../components/previous-results";
 import { inScoreboard } from "../lib/scoreboard";
 import { Banner, Button, Card, Empty, Page, Stat, money, signedMoney, pnlClass, when } from "../components/ui";
 
@@ -52,6 +55,13 @@ export default function PaperTradingPage() {
   const [balanceEditMode, setBalanceEditMode] = useState(false);
   const [newBalance, setNewBalance] = useState("10000");
   const [backtest, setBacktest] = useState<PaperBacktestResult | null>(null);
+  const [previous, setPrevious] = useState<PreviousStrategy[]>([]);
+
+  useEffect(() => {
+    getPaperPrevious()
+      .then(setPrevious)
+      .catch(() => setPrevious([]));
+  }, []);
   const [closeAllConfirm, setCloseAllConfirm] = useState(false);
   const [emergencyConfirm, setEmergencyConfirm] = useState(false);
   const [isPaperPaused, setIsPaperPaused] = useState(true);
@@ -478,7 +488,25 @@ export default function PaperTradingPage() {
         trades={history.filter((trade) => inScoreboard(trade.closed_at || trade.opened_at))}
         empty="No closed paper trades yet. Simulated copies close when that wallet sells or the game resolves."
       />
-      <PnlCalendar trades={history} openPositions={positions} />
+      {/* Starts at the current strategy; earlier trades stay stored (Account: "Previous traders"). */}
+      <PnlCalendar trades={history.filter((trade) => inScoreboard(trade.closed_at || trade.opened_at))} openPositions={positions} />
+      {previous.length > 0 && (
+        <Card
+          title="Previous traders"
+          description="Paper results from wallets copied before the current one. Their trades stay stored; they just no longer count in the figures above. Paper funds carry on."
+        >
+          <details className="rounded-xl border border-gray-200 p-4">
+            <summary className="cursor-pointer text-sm font-medium text-gray-700">
+              {previous.map((p) => p.name).join(", ")}
+            </summary>
+            <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+              {previous.map((p) => (
+                <PreviousResults key={p.name} s={p} kind="paper" />
+              ))}
+            </div>
+          </details>
+        </Card>
+      )}
     </Page>
   );
 }

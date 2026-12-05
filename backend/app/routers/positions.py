@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.order import Position, Fill
-from app.services.clear_history import in_scoreboard
+from app.services.clear_history import in_scoreboard, in_window, previous_windows
 from app.services.market_labels import labels_for_slugs
 from app.services.position_marks import refresh_open_marks
 from app.services.realized_pnl import Reconciliations, source_summary
@@ -189,6 +189,39 @@ async def close_position(position_id: str, current_price: float | None = None, d
             "pnl_percent": (mine["pnl"] / entry_cost * 100) if entry_cost > 0 else 0,
         },
     }
+
+
+@router.get("/summary/previous")
+async def previous_strategies_summary(db: Session = Depends(get_db)):
+    """Live results of each earlier strategy (e.g. BreakTheBank), kept after the scoreboard reset.
+
+    Same figures as Total P&L / Win rate / Trades on Account, for that strategy's window only.
+    """
+    recs = Reconciliations.load(db)
+    live = db.query(Position).filter(Position.is_live.is_(True)).all()
+    out = []
+    for name, start, end in previous_windows():
+        lots = [p for p in live if in_window(p.opened_at, start, end)]
+        closed = [p for p in lots if p.status != "OPEN"]
+        results = [recs.result(p) for p in closed]
+        wins = closed_win_stats(r.pnl for r in results)
+        source = source_summary(results, recs)
+        out.append({
+            "name": name,
+            "start": iso_utc(start),
+            "end": iso_utc(end),
+            "trades": len(lots),
+            "closed": len(closed),
+            "still_open": len(lots) - len(closed),
+            "winning_trades": wins["winning_trades"],
+            "win_rate_pct": wins["win_rate_pct"],
+            "realized_pnl": round(sum(r.pnl for r in results), 2),
+            "staked": round(sum(r.cost for r in results), 2),
+            "fees": round(sum(r.fees for r in results), 2),
+            "realized_source": source["realized_source"],
+            "recorded_realized_pnl": source["recorded_pnl"],
+        })
+    return {"status": "ok", "strategies": out}
 
 
 @router.get("/summary/portfolio")

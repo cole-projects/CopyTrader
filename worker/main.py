@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 import time
 import logging
 from datetime import datetime
@@ -19,7 +20,7 @@ from app.services.paper_copy import copy_new_paper_trades
 from app.services.price_window import signal_age_seconds
 from app.services.wallet_activity import normalize_wallet
 from app.services.trade_stream import TradeStream
-from app.services.adaptive import sync_tracked_wallets
+from app.services.adaptive import kelly_in_use, sync_tracked_wallets
 from app.services.position_closer import close_positions
 from app.services.position_marks import sync_exchange_holdings
 from monitor import SourceTradeMonitor
@@ -430,6 +431,51 @@ def process_events(db, events, test_wallet, matcher, risk_engine, live_executor,
             )
 
 
+ADAPTIVE_EVERY_SECONDS = 300
+
+
+class AdaptiveRunner:
+    """Adaptive NBA/NFL win rates, kept off the trading loop.
+
+    They only feed Kelly sizing, so the sync runs only while a book sizes with Kelly, at most every
+    ADAPTIVE_EVERY_SECONDS, in its own thread and DB session. It used to run at the top of every
+    7 s cycle (~1.2 s and ~25 Polymarket requests each time), delaying the live wallet check.
+    """
+
+    def __init__(self, session_factory=SessionLocal, every: float = ADAPTIVE_EVERY_SECONDS):
+        self.session_factory = session_factory
+        self.every = every
+        self._thread: threading.Thread | None = None
+        self._last = 0.0
+
+    def maybe_start(self, strategy, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        if not kelly_in_use(strategy):
+            return False
+        if self._thread is not None and self._thread.is_alive():
+            return False
+        if now - self._last < self.every:
+            return False
+        self._last = now
+        self._thread = threading.Thread(target=self._run, daemon=True, name="adaptive-sync")
+        self._thread.start()
+        return True
+
+    def _run(self) -> None:
+        db = self.session_factory()
+        try:
+            result = sync_tracked_wallets(db)
+            if result.get("ingested") or result.get("settled"):
+                logger.info(
+                    "Adaptive model ingested %s settled %s across %s wallet(s)",
+                    result.get("ingested"), result.get("settled"), result.get("wallets"),
+                )
+        except Exception:
+            logger.warning("Adaptive model sync failed", exc_info=True)
+        finally:
+            db.close()
+
+
 def _live_wallets(session_factory=SessionLocal) -> list[str]:
     db = session_factory()
     try:
@@ -498,6 +544,7 @@ def main():
 
         monitoring_paused_logged = False
         stream = None  # started the first time live copying runs; never while paused
+        adaptive_runner = AdaptiveRunner()
         last_mode = (startup_mode.paper_mode, startup_mode.live_trading)
 
         while True:
@@ -505,17 +552,6 @@ def main():
             logger.info(f"Worker heartbeat #{iteration}")
 
             db.expire_all()
-            try:
-                adaptive = sync_tracked_wallets(db)
-                if adaptive.get("ingested") or adaptive.get("settled"):
-                    logger.info(
-                        "Adaptive model ingested %s settled %s across %s wallet(s)",
-                        adaptive.get("ingested"),
-                        adaptive.get("settled"),
-                        adaptive.get("wallets"),
-                    )
-            except Exception:
-                logger.warning("Adaptive model sync failed", exc_info=True)
             try:
                 synced = sync_exchange_holdings(db)
                 adopted = synced.get("adopted") or 0
@@ -528,6 +564,7 @@ def main():
             except Exception:
                 logger.warning("Could not sync US holdings", exc_info=True)
             strategy = db.query(StrategySettings).filter_by(id="singleton").first()
+            adaptive_runner.maybe_start(strategy)  # background, only while Kelly sizing is on
             execution_mode = read_execution_mode()
             live_paused = strategy is None or bool(strategy.automation_paused)
             paper_paused = strategy is None or (

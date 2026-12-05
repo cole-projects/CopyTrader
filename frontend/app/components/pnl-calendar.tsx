@@ -7,9 +7,7 @@ import { Card, parseUtc, pnlClass, signedMoney } from "./ui";
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 const DAY_NOTES: Record<string, string> = {
-  "2026-11-08": "New Kelly model",
-  "2026-11-21": "Live: skip under 30¢",
-  "2026-11-24": "Live: $3 trades",
+  "2026-12-04": "Live: ropetard, $4",
 };
 
 function localDayKey(date: Date) {

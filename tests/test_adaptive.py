@@ -225,7 +225,22 @@ class AdaptiveModelTests(unittest.TestCase):
         self.db.add(PaperAccount(id="singleton", test_wallet=other))
         self.db.commit()
         wallets = _wallets_to_sync(self.db)
-        self.assertEqual(set(wallets), {BREAK_THE_BANK, other})
+        self.assertEqual(set(wallets), {other})  # BreakTheBank is no longer synced by default
+
+    def test_breakthebank_synced_only_when_copied(self):
+        self.db.add(PaperAccount(id="singleton", test_wallet=BREAK_THE_BANK))
+        self.db.commit()
+        self.assertEqual(_wallets_to_sync(self.db), [BREAK_THE_BANK])
+
+    def test_kelly_in_use(self):
+        from app.services.adaptive import kelly_in_use
+        self.assertFalse(kelly_in_use(None))
+        self.assertFalse(kelly_in_use(StrategySettings(sizing_mode="fixed", paper_sizing_mode="fixed")))
+        self.assertTrue(kelly_in_use(StrategySettings(sizing_mode="kelly", paper_sizing_mode="fixed")))
+        self.assertTrue(kelly_in_use(StrategySettings(sizing_mode="fixed", paper_sizing_mode="kelly",
+                                                      paper_automation_paused=False)))
+        self.assertFalse(kelly_in_use(StrategySettings(sizing_mode="fixed", paper_sizing_mode="kelly",
+                                                       paper_automation_paused=True)))
 
 
 if __name__ == "__main__":

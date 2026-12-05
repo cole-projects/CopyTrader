@@ -240,6 +240,22 @@ export default function SettingsPage() {
     }
   };
 
+  const handlePaperCopySells = async (enabled: boolean) => {
+    if (!settings) return;
+    setSavingSells("paper");
+    setError(null);
+    setSuccess(null);
+    try {
+      await updateStrategySettings({ paper_copy_source_exits: enabled });
+      setSettings({ ...settings, paper_copy_source_exits: enabled });
+      setSuccess(enabled ? "Paper copies will sell when he sells" : "Paper copies held to the end of the game when he sells");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save");
+    } finally {
+      setSavingSells(null);
+    }
+  };
+
   const handleCopySells = async (wallet: string, enabled: boolean) => {
     setSavingSells(wallet);
     setError(null);
@@ -786,6 +802,24 @@ export default function SettingsPage() {
                           ? `NBA ${traderWinRates[paperSource.toLowerCase()].nba}% · NFL ${traderWinRates[paperSource.toLowerCase()].nfl}%`
                           : "NBA and NFL win rates not seeded yet"}
                       </p>
+                      {settings && (
+                        <label className="mt-1.5 flex items-center gap-2 text-xs text-gray-700">
+                          <input
+                            type="checkbox"
+                            checked={settings.paper_copy_source_exits !== false}
+                            disabled={savingSells === "paper"}
+                            onChange={(e) => void handlePaperCopySells(e.target.checked)}
+                          />
+                          <span>
+                            Copy his sells
+                            <span className="text-gray-500">
+                              {settings.paper_copy_source_exits !== false
+                                ? " · sells when he sells"
+                                : " · off: holds every copy to the end of the game"}
+                            </span>
+                          </span>
+                        </label>
+                      )}
                     </div>
                     <button
                       type="button"
